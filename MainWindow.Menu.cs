@@ -53,11 +53,45 @@ public partial class MainWindow
 
     void Exit_Click(object sender, RoutedEventArgs e) => Exit();
 
+    Autostart _autostart = Autostart.Current;
+    Autostart.State? _lastAutostart;
+    long _startupRetryAt;
+
+    internal void SyncAutostart(bool animate, bool failed = false)
+    {
+        if (failed) _startupRetryAt = Environment.TickCount64 + 3000;
+        else if (!animate && Environment.TickCount64 < _startupRetryAt) return;
+        else _startupRetryAt = 0;
+        var state = _autostart.Status();
+        if (!failed && !animate && _lastAutostart == state) return;
+        _lastAutostart = failed ? null : state;
+        AutostartSwitch.Set(state == Autostart.State.On, animate);
+        AutostartHint.Text = failed ? "Не удалось сохранить" : state switch
+        {
+            Autostart.State.OtherCopy => "Включено для другой копии",
+            Autostart.State.DisabledByWindows => "Отключено в Windows",
+            Autostart.State.Conflict => "Другая запись в Windows",
+            Autostart.State.Unavailable => "Не удалось проверить",
+            _ => ""
+        };
+        AutostartHint.SetVisible(AutostartHint.Text.Length != 0);
+        AutostartRow.ToolTip = state switch
+        {
+            Autostart.State.OtherCopy => "Запускать эту копию вместо старой",
+            Autostart.State.DisabledByWindows or Autostart.State.Conflict => "Открыть автозагрузку Windows",
+            _ => null
+        };
+    }
+
     void Autostart_Click(object sender, RoutedEventArgs e)
     {
-        try { Autostart.Set(!Autostart.Enabled); }
-        catch (Exception ex) { App.Log(ex); }
-        UpdateSwitches(true);
+        try
+        {
+            if (_autostart.Toggle() is Autostart.State.DisabledByWindows or Autostart.State.Conflict)
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:startupapps") { UseShellExecute = true })?.Dispose();
+            SyncAutostart(true);
+        }
+        catch (Exception ex) { App.Log(ex); SyncAutostart(false, failed: true); }
     }
 
     void Lyrics_Click(object sender, RoutedEventArgs e)
@@ -135,7 +169,7 @@ public partial class MainWindow
         WeatherSwitch.Set(Settings.Weather, animate);
         FullscreenSwitch.Set(Settings.HideFullscreen, animate);
         CinemaSwitch.Set(Settings.Cinema, animate);
-        AutostartSwitch.Set(Autostart.Enabled, animate);
+        SyncAutostart(animate);
 
         for (int i = 0; i < SourceChips.Children.Count; i++)
             ((ToggleButton)SourceChips.Children[i]).IsChecked = Settings.LyricSources.HasFlag((LyricSource)(1 << i));

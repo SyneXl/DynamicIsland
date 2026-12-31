@@ -34,6 +34,10 @@ static partial class Program
             Directory.CreateDirectory(output);
             window = ToolTipWindow(false); var root = (FrameworkElement)window.Content;
             window.Show(); Pump(100);
+            // The off-screen fixture cannot receive MouseEnter. Model a user staying
+            // over the controls so a previous action's collapse timer cannot dismiss the next prompt.
+            Set(window, "_hovered", true);
+            Set(window, "_fallbackOptions", new ThroneFallbackOptions());
             var events = new ConcurrentQueue<string>();
             var api = new ConflictThroneApi(events);
             var zapret = new FakeZapretSystem();
@@ -194,8 +198,9 @@ static partial class Program
             Reset("ThroneServers", false, true);
             Set(window, "_throneStatus", new ThroneStatus("running", 11, "FI Helsinki", 11)); Call(window, "FillThroneServers");
             ((Button)((StackPanel)Element("ThroneServerRows")).Children[1]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            Prompt("Throne"); Click("ThroneConflictNo"); Done();
-            Check(api.Inner.Profile == 12 && removals == 0, "stale live server switch also checks conflict and retains requested server");
+            Done();
+            Check(api.Inner.Requests.All(r => r.Method == "GET") && api.Inner.State == "idle" && Answer() == null && removals == 0,
+                "a server row never restarts VPN after an external stop, even with Zapret running");
 
             Reset("Throne", false, true);
             using (var entered = new ManualResetEventSlim())
@@ -206,6 +211,17 @@ static partial class Program
             }
             Check(api.Inner.State == "idle" && removals == 0 && Answer() == null, "navigation during preflight cancels before showing or executing a hidden prompt");
 
+            Reset("Throne", false, false);
+            Set(window, "_hovered", false);
+            Set(window, "_throneBusy", true);
+            Call(window, "ResetMenuRetention");
+            Call(window, "Collapse");
+            Check(Field<object>("_panel").ToString() == "Throne", "busy operation defers pointer collapse");
+            Set(window, "_throneBusy", false);
+            Call(window, "RearmThroneCollapse");
+            Until(() => Field<object>("_panel").ToString() == "None");
+            Check(Pending() == null, "the page closes after a slow operation finishes outside hover");
+            Set(window, "_hovered", true);
             Reset("Throne", false, true); Click("ThroneAction"); Prompt("Throne"); window.Close(); Done();
             Check(removals == 0 && api.Inner.State == "idle", "closing with an unanswered prompt releases waiter without network side effects");
             File.WriteAllText(Path.Combine(output, "tests-result.json"), JsonSerializer.Serialize(new { passed = true, checks = _checks, liveVpnChanged = false, externalProcessesLaunched = false }));

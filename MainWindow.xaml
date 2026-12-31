@@ -669,7 +669,7 @@
 
             <local:Goo x:Name="Body" IsHitTestVisible="False"/>
 
-            <Border x:Name="Pill" Background="Transparent" HorizontalAlignment="Center" VerticalAlignment="Top"/>
+            <Border x:Name="Pill" Background="Transparent"/>
 
             <Grid x:Name="IslandContent">
             <Grid x:Name="Host">
@@ -827,6 +827,8 @@
                 <Grid x:Name="NoticeView" Width="320" Height="64" HorizontalAlignment="Center" VerticalAlignment="Top">
                     <Border x:Name="NoticeBack" Width="40" Height="40" CornerRadius="11" Background="#1FFFFFFF"
                             HorizontalAlignment="Left" Margin="12,0,0,0">
+                        <Grid>
+                        <local:CountryFlag x:Name="NoticeFlag" Width="26" Height="18"/>
                         <local:Icon x:Name="NoticeIcon" Width="22" Height="22" RenderTransformOrigin="0.5,0.5">
                             <local:Icon.RenderTransform>
                                 <TransformGroup>
@@ -836,6 +838,7 @@
                                 </TransformGroup>
                             </local:Icon.RenderTransform>
                         </local:Icon>
+                        </Grid>
                     </Border>
                     <StackPanel Margin="64,0,22,0" VerticalAlignment="Center">
                         <TextBlock x:Name="NoticeTitle" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
@@ -1437,7 +1440,17 @@
                                     <local:Toggle x:Name="ThroneHomeSwitch" Style="{StaticResource RowSwitch}"/>
                                 </Grid>
                             </Button>
+                            <Button x:Name="ThroneCancelPing" Style="{StaticResource ChipButton}" Height="32" Margin="12,8,12,0" Click="ThronePing_Click" Content="Остановить тест" Visibility="Collapsed"/>
                             <TextBlock x:Name="ThroneNote" FontSize="11.5" Foreground="{StaticResource Dim}" TextWrapping="Wrap" Margin="12,12,12,0" Visibility="Collapsed"/>
+                            <Button x:Name="ThroneFallbackRow" Style="{StaticResource RowButton}" Height="48" Click="ThroneFallbackOpen_Click" Visibility="Collapsed">
+                                <Grid Margin="12,0">
+                                    <TextBlock Text="Автопереключение" VerticalAlignment="Center"/>
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                        <TextBlock x:Name="ThroneFallbackValue" Foreground="{StaticResource Dim}" Text="Выкл."/>
+                                        <local:Icon Style="{StaticResource RowChevron}" Margin="8,1,0,0"/>
+                                    </StackPanel>
+                                </Grid>
+                            </Button>
                             <StackPanel x:Name="ThroneInstallOffer" Margin="12,12,12,0" Visibility="Collapsed">
                                 <TextBlock Text="Установщик в «Загрузках»" FontSize="12" Foreground="{StaticResource Dim}" Margin="0,0,0,8"/>
                                 <Button x:Name="ThroneRunInstaller" Style="{StaticResource ChipButton}" Content="Запустить установщик" Height="34" Click="ThroneRunInstaller_Click"/>
@@ -1446,12 +1459,66 @@
                     </ScrollViewer>
                 </Grid>
 
+                <Grid x:Name="ThroneFallbackView" Width="400" Height="372" HorizontalAlignment="Center" VerticalAlignment="Top">
+                    <StackPanel x:Name="FallbackContent" Margin="10,8,10,16">
+                        <Button Style="{StaticResource BackButton}" Content="АВТОПЕРЕКЛЮЧЕНИЕ" Click="FallbackBack_Click" HorizontalAlignment="Left"/>
+                        <local:RowList Margin="0,8,0,0">
+                            <Button Style="{StaticResource RowButton}" Height="48" Click="FallbackToggle_Click">
+                                <Grid Margin="12,0"><TextBlock Text="Автоматически" VerticalAlignment="Center"/>
+                                    <local:Toggle x:Name="FallbackSwitch" Style="{StaticResource RowSwitch}"/>
+                                </Grid>
+                            </Button>
+                            <Button Style="{StaticResource RowButton}" Height="58" Click="FallbackChoose_Click">
+                                <Grid Margin="12,0"><StackPanel VerticalAlignment="Center" Margin="0,0,28,0">
+                                    <TextBlock Text="Серверы и группы"/>
+                                    <TextBlock x:Name="FallbackSelectionText" Text="Не выбраны" FontSize="12" Foreground="{StaticResource Dim}" Margin="0,4,0,0"/>
+                                </StackPanel><local:Icon Style="{StaticResource RowChevron}"/></Grid>
+                            </Button>
+                            <Button Style="{StaticResource RowButton}" Height="48" Click="FallbackInterval_Click">
+                                <Grid Margin="12,0"><TextBlock Text="Интервал проверки" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="FallbackIntervalText" HorizontalAlignment="Right" VerticalAlignment="Center" Foreground="{StaticResource Dim}" Text="3 с"/>
+                                </Grid>
+                            </Button>
+                        </local:RowList>
+                        <Grid x:Name="FallbackStaleRow" Margin="12,10,12,0" Visibility="Collapsed">
+                            <TextBlock x:Name="FallbackStaleText" VerticalAlignment="Center" FontSize="13" Foreground="{StaticResource Dim}"/>
+                            <Button x:Name="FallbackPrune" Style="{StaticResource ChipButton}" HorizontalAlignment="Right"
+                                    Width="92" Content="Убрать" Click="FallbackPrune_Click"
+                                    AutomationProperties.Name="Убрать устаревшие отметки" ToolTip="Убрать только старые отметки из автопереключения"/>
+                        </Grid>
+                        <TextBlock x:Name="FallbackState" Text="Выключено" FontSize="13" Margin="12,18,12,0" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="FallbackLastSwitch" FontSize="11.5" Foreground="{StaticResource Dim}" Margin="12,6,12,0" TextTrimming="CharacterEllipsis" Visibility="Collapsed"/>
+                    </StackPanel>
+                </Grid>
+
+                <Grid x:Name="ThroneFallbackChoicesView" Width="420" Height="466" HorizontalAlignment="Center" VerticalAlignment="Top">
+                    <Grid Margin="10,8,10,12">
+                        <Grid.RowDefinitions><RowDefinition Height="32"/><RowDefinition Height="Auto"/><RowDefinition Height="40"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                        <Button x:Name="FallbackChoicesBack" Style="{StaticResource BackButton}" Content="СЕРВЕРЫ И ГРУППЫ" Click="FallbackChoicesBack_Click" HorizontalAlignment="Left" MaxWidth="280" ClipToBounds="True"/>
+                        <Button Style="{StaticResource ChipButton}" x:Name="FallbackClear" Content="Убрать всё" Click="FallbackClear_Click" HorizontalAlignment="Right" Padding="12,4"/>
+                        <TextBlock x:Name="FallbackChoicesNote" Grid.Row="1" FontSize="11.5" Foreground="{StaticResource Dim}" Margin="12,8,12,6" TextWrapping="Wrap"/>
+                        <Border Grid.Row="2" Background="#181818" CornerRadius="14" Margin="8,3,8,7" Padding="10,4" PreviewMouseLeftButtonDown="FallbackSearch_MouseDown">
+                            <Grid><local:Icon Kind="Search" Width="12" Height="12" Fill="{StaticResource Dim}" HorizontalAlignment="Left"/>
+                                <TextBox x:Name="FallbackFilter" Margin="22,0,0,0" Background="Transparent" BorderThickness="0" Foreground="White" CaretBrush="White" FontSize="13" VerticalContentAlignment="Center" TextChanged="FallbackFilter_TextChanged" PreviewKeyDown="FallbackSearch_KeyDown" AutomationProperties.Name="Поиск резервных серверов и групп"/>
+                                <TextBlock Text="Поиск" Margin="24,0,0,0" Foreground="{StaticResource Dim}" FontSize="12" VerticalAlignment="Center" IsHitTestVisible="False">
+                                    <TextBlock.Style><Style TargetType="TextBlock"><Setter Property="Visibility" Value="Collapsed"/><Style.Triggers>
+                                        <DataTrigger Binding="{Binding Text, ElementName=FallbackFilter}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger>
+                                    </Style.Triggers></Style></TextBlock.Style>
+                                </TextBlock>
+                            </Grid>
+                        </Border>
+                        <ScrollViewer x:Name="FallbackChoicesScroll" Grid.Row="3" Style="{StaticResource MenuScrollViewer}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" PreviewMouseWheel="MenuScroll_PreviewMouseWheel">
+                            <local:ThroneRows x:Name="FallbackChoiceRows"/>
+                        </ScrollViewer>
+                    </Grid>
+                </Grid>
+
                 <Grid x:Name="ThroneGroupsView" Width="380" Height="430" HorizontalAlignment="Center" VerticalAlignment="Top">
                     <Grid Margin="10,8,10,14">
                         <Grid.RowDefinitions><RowDefinition Height="36"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                         <Button Style="{StaticResource BackButton}" Content="ГРУППА THRONE" Click="ThroneBack_Click"/>
                         <ScrollViewer x:Name="ThroneGroupsScroll" Grid.Row="1" Style="{StaticResource MenuScrollViewer}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" PreviewMouseWheel="MenuScroll_PreviewMouseWheel">
-                            <StackPanel x:Name="ThroneGroupRows"/>
+                            <local:ThroneRows x:Name="ThroneGroupRows"/>
                         </ScrollViewer>
                         <TextBlock x:Name="ThroneGroupsEmpty" Grid.Row="2" Text="Добавь подписку или серверы в Throne" FontSize="12" TextWrapping="Wrap" Foreground="{StaticResource Dim}" Margin="12,12" Visibility="Collapsed"/>
                     </Grid>
@@ -1477,7 +1544,7 @@
                             </Grid>
                         </Border>
                         <ScrollViewer x:Name="ThroneServersScroll" Grid.Row="3" Style="{StaticResource MenuScrollViewer}" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" PreviewMouseWheel="MenuScroll_PreviewMouseWheel">
-                            <StackPanel x:Name="ThroneServerRows"/>
+                            <local:ThroneRows x:Name="ThroneServerRows"/>
                         </ScrollViewer>
                         <TextBlock x:Name="ThroneServerNote" Grid.Row="4" FontSize="11.5" TextWrapping="Wrap" Foreground="{StaticResource Dim}" Margin="12,8,12,0"/>
                     </Grid>
@@ -1531,10 +1598,13 @@
                                 <local:Toggle x:Name="FullscreenSwitch" Style="{StaticResource RowSwitch}"/>
                             </Grid>
                         </Button>
-                        <Button Style="{StaticResource RowButton}" Click="Autostart_Click">
+                        <Button x:Name="AutostartRow" Style="{StaticResource RowButton}" Click="Autostart_Click">
                             <Grid>
                                 <local:Icon Style="{StaticResource RowIcon}" Kind="Windows"/>
-                                <TextBlock Style="{StaticResource RowLabel}" Text="Запускать с Windows"/>
+                                <StackPanel Margin="29,0,50,0" VerticalAlignment="Center">
+                                    <TextBlock Text="Запускать с Windows"/>
+                                    <TextBlock x:Name="AutostartHint" FontSize="11" Foreground="{StaticResource Dim}" Visibility="Collapsed"/>
+                                </StackPanel>
                                 <local:Toggle x:Name="AutostartSwitch" Style="{StaticResource RowSwitch}"/>
                             </Grid>
                         </Button>

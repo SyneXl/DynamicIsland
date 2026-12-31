@@ -18,6 +18,22 @@ public partial class MainWindow
     Panel _mixerReturnPanel;
     Func<MixerSnapshot?>? _mixerReader = null;
     Func<string, string[]?, float?, bool?, bool>? _mixerWriter = null;
+    long _mixerKeyboardUntil;
+    bool MixerInputActive => _view == View.Mixer && (MixerView.IsMouseCaptureWithin || Environment.TickCount64 < _mixerKeyboardUntil);
+
+    void PrepareMixerInput()
+    {
+        MixerView.LostMouseCapture += (_, _) => Dispatcher.BeginInvoke(() =>
+        {
+            if (_panel == Panel.Mixer && !_hovered && !RetainMenuForPointer()) _collapseTimeout.Start(CollapseDelay);
+        });
+    }
+    void KeepMixerForKeyboard()
+    {
+        _mixerKeyboardUntil = Environment.TickCount64 + 1200;
+        _collapseTimeout.Cancel();
+        if (!_hovered) _collapseTimeout.Start(TimeSpan.FromMilliseconds(1300));
+    }
 
     void MixerOpen_Click(object sender, RoutedEventArgs e)
     {
@@ -108,9 +124,11 @@ public partial class MainWindow
         slider.Changed += (_, _) => ChangeMixer(row, (float)slider.Value / 100, null);
         track.LostMouseCapture += (_, _) => Dispatcher.BeginInvoke(() => { if (_panel == Panel.Mixer) RefreshMixer(); });
         track.Focusable = mute.Focusable = true;
+        mute.PreviewKeyDown += (_, e) => { if (e.Key is Key.Space or Key.Enter) KeepMixerForKeyboard(); };
         track.PreviewKeyDown += (_, e) =>
         {
             if (e.Key is not (Key.Left or Key.Right or Key.Up or Key.Down or Key.Home or Key.End)) return;
+            KeepMixerForKeyboard();
             e.Handled = true;
             float value = e.Key == Key.Home ? 0 : e.Key == Key.End ? 1
                 : Math.Clamp((row.Channel?.Volume ?? 0) + (e.Key is Key.Right or Key.Up ? WheelVolumeStep : -WheelVolumeStep), 0, 1);

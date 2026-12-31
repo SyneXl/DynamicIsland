@@ -11,6 +11,7 @@ static partial class Program
 {
     static void ThroneHomeTests(MainWindow window, string output, Action<string> capture)
     {
+        Set(window, "_fallbackOptions", new ThroneFallbackOptions());
         CountryFlagTests();
         void Complete(Task task)
         {
@@ -37,7 +38,7 @@ static partial class Program
         Set(window, "_throneObservedRunning", false);
         Set(window, "_throneGroups", new[] { new ThroneGroup(1, "Subscription One", true, 2), new ThroneGroup(2, "Subscription Two", true, 1) });
         Set(window, "_throneProfiles", new[] { new ThroneProfile(11, 1, "🇩🇪 Frankfurt", 85, "vless", false), new ThroneProfile(12, 1, "🇳🇱 Amsterdam", 25, "vless", false), new ThroneProfile(21, 2, "🇫🇮 Ultima Free", 19, "vless", false) });
-        Page("Throne"); Poll();
+        Page("ThroneServers"); Poll();
         Check(Prefs().Profile == 11 && Text("ThroneServerText") == "Frankfurt" && Text("ThroneActive") == "Frankfurt",
             "first confirmed running state replaces the old persisted server in both labels");
         Check(((CountryFlag)window.FindName("ThroneServerFlag")).Code == "DE" && Checked(11) && !Checked(12), "selected flag and checkmark follow the actual running server");
@@ -51,7 +52,7 @@ static partial class Program
         fake.Profile = 21; fake.ActiveName = "🇫🇮 Ultima Free"; Poll();
         Check(Prefs().Group == 2 && Prefs().Profile == 21 && Text("ThroneGroupText") == "Subscription Two" && Checked(21),
             "external cross-group switch follows the active subscription as well as its server");
-        capture("throne-external-server.png");
+        Page("Throne"); capture("throne-external-server.png");
         Set(window, "_thronePreferences", Prefs() with { Group = 1, Profile = 11 }); Call(window, "FillThroneServers"); Poll();
         Check(Prefs().Group == 1 && Prefs().Profile == 11 && !Checked(11), "same-server heartbeat does not undo deliberate browsing of another group or mark it as connected");
         fake.Profile = 12; fake.ActiveName = "🇳🇱 Amsterdam"; Poll();
@@ -87,6 +88,9 @@ static partial class Program
         bool Polling() => (bool)typeof(MainWindow).GetProperty("ShouldPollThrone", Private)!.GetValue(window)!;
         Check(Polling(), "visible home indicator enables bounded Throne polling");
         Set(window, "_hiddenByFullscreen", true); Check(!Polling(), "hidden fullscreen home does not poll Throne in the background"); Set(window, "_hiddenByFullscreen", false);
+        Set(window, "_fallbackOptions", new ThroneFallbackOptions(true, [1]));
+        Set(window, "_hiddenByFullscreen", true); Check(Polling(), "fallback continues in fullscreen when explicitly enabled");
+        Set(window, "_hiddenByFullscreen", false); Set(window, "_fallbackOptions", new ThroneFallbackOptions());
         Check(((FrameworkElement)window.FindName("IdleBigView")).Height == 124, "ordinary weather/volume/VPN home keeps the original size");
         capture("home-vpn-on.png");
         var date = (FrameworkElement)window.FindName("BigDate");
@@ -121,6 +125,8 @@ static partial class Program
         Page("Player"); ((Button)home).RaiseEvent(new RoutedEventArgs(Button.ClickEvent)); Pump(150);
         Check(Call(window, "TargetView")!.ToString() == "Throne", "home status click opens Throne, not a connection toggle");
         Check(fake.Requests.All(r => r.Method == "GET"), "home display, preference toggle and shortcut never start or stop the VPN");
+        Check(Field<IThroneApi>("_throneApi") == fake, "home navigation retains the healthy API instead of rediscovering it");
+        Set(window, "_throneApi", null!); Set(window, "_throneStatus", null!);
         Set(window, "_throneInstallation", new ThroneDiscoveryResult(null, null, false, false, null, null)); Call(window, "SyncThrone");
         Check(home.Visibility == Visibility.Collapsed, "clients without compatible Throne do not get an empty home indicator");
         Page("None"); Check(!Polling(), "ordinary compact island does not run a permanent VPN polling loop");
@@ -169,12 +175,40 @@ static partial class Program
                 Set(window, "_throneInstallation", found); Set(window, "_throneApi", reader);
                 Set(window, "_thronePreferences", Settings.Throne with { ShowOnHome = true });
                 Set(window, "_saveThronePreferences", (Func<ThronePreferences, bool>)(_ => throw new Exception("Unexpected settings write in read-only probe")));
-                var refresh = (Task)Call(window, "RefreshThroneAsync", false)!;
+                var refresh = (Task)Call(window, "LoadThroneCatalogAsync", reader, CancellationToken.None)!;
                 var watch = System.Diagnostics.Stopwatch.StartNew();
                 while (!refresh.IsCompleted && watch.ElapsedMilliseconds < 45000) Pump(20);
                 Check(refresh.IsCompleted, "live read-only API refresh completes"); refresh.GetAwaiter().GetResult();
+                var poll = (Task)Call(window, "RefreshThroneAsync", false)!;
+                while (!poll.IsCompleted && watch.ElapsedMilliseconds < 45000) Pump(10);
+                Check(poll.IsCompletedSuccessfully, "live status request completes");
                 var status = (ThroneStatus?)typeof(MainWindow).GetField("_throneStatus", Private)!.GetValue(window);
                 Check(status != null, "local Throne API returned authoritative status");
+                var requests = reader.Reads.Count;
+                var reopen = (Task)Call(window, "OpenThroneAsync")!;
+                while (!reopen.IsCompleted && watch.ElapsedMilliseconds < 45000) Pump(10);
+                Check(reopen.IsCompletedSuccessfully && reader.Reads.Count == requests + 1 && reader.Reads.Last() == "GET /v1/status", "reopening the panel uses only one status read");
+                var profiles = (ThroneProfile[])typeof(MainWindow).GetField("_throneProfiles", Private)!.GetValue(window)!;
+                Console.WriteLine($"API version={status!.Version}; profiles={profiles.Length}; load + reopen={watch.ElapsedMilliseconds}ms");
+                var options = Settings.ThroneFallback;
+                if (options.Source == null || string.Equals(options.Source, found.DataDirectory, StringComparison.OrdinalIgnoreCase))
+                {
+                    var allowed = (int[])Call(window, "FallbackIds")!;
+                    var missing = options.ProfileIds.Except(allowed).ToArray();
+                    var absent = missing.Except(profiles.Select(p => p.Id)).ToArray();
+                    Console.WriteLine($"Absent IDs={absent.Length}; without stored identity={absent.Count(id => options.Identities?.ContainsKey(id) != true)}");
+                    Console.WriteLine($"Fallback enabled={options.Enabled}; selected individuals={options.ProfileIds.Length}; groups={options.GroupIds.Length}; eligible={allowed.Length}; unresolved={options.ProfileIds.Except(allowed).Count()}; active included={allowed.Contains(status.ProfileId)}");
+                }
+                if (status.Running && profiles.Length > 0)
+                {
+                    var current = profiles.First(p => p.Id == status.ProfileId);
+                    var group = (Task)Call(window, "LoadThroneGroupAsync", current.Group, false)!;
+                    while (!group.IsCompleted && watch.ElapsedMilliseconds < 45000) Pump(10);
+                    Check(group.IsCompletedSuccessfully && reader.Filters.Last()?.ContainsKey("group") == true, "only open group requests detailed pings");
+                    var updated = (ThroneProfile[])typeof(MainWindow).GetField("_throneProfiles", Private)!.GetValue(window)!;
+                    Check(updated.Length == profiles.Length && updated.Any(p => p.Id == current.Id), "group refresh preserves other subscriptions");
+                    Console.WriteLine($"active group count={updated.Count(p=>p.Group==current.Group)}; projected={reader.Filters.Any(q=>q?.ContainsKey("fields")==true)}");
+                }
                 var preferences = (ThronePreferences)typeof(MainWindow).GetField("_thronePreferences", Private)!.GetValue(window)!;
                 Check(!status!.Running || preferences.Profile == status.ProfileId, "live confirmed profile and selector agree");
                 var home = (TextBlock)window.FindName("HomeThroneText");
@@ -194,10 +228,11 @@ static partial class Program
     sealed class ReadOnlyThroneApi(IThroneApi inner) : IThroneApi
     {
         public List<string> Reads { get; } = [];
+        public List<Dictionary<string, string>?> Filters { get; } = [];
         public Task<JsonElement> CallAsync(string method, string path, object? body = null, Dictionary<string, string>? query = null, CancellationToken cancel = default)
         {
             if (method != "GET") throw new Exception("Read-only probe rejected a mutating API request");
-            Reads.Add(method + " " + path); return inner.CallAsync(method, path, body, query, cancel);
+            Filters.Add(query); Reads.Add(method + " " + path); return inner.CallAsync(method, path, body, query, cancel);
         }
     }
 }

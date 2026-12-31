@@ -6,8 +6,8 @@ namespace DynamicIsland;
 public partial class MainWindow
 {
     bool ShowHomeThrone => _thronePreferences.ShowOnHome && (_throneInstallation?.Capable == true || _throneApi != null);
-    bool ShouldPollThrone => !_hiddenByFullscreen && !_sentAway && (_view is View.Throne or View.ThroneGroups or View.ThroneServers
-        || _view == View.IdleBig && ShowHomeThrone);
+    bool ShouldPollThrone => _fallbackOptions.Enabled || !_hiddenByFullscreen && !_sentAway && (_view is View.Throne or View.ThroneGroups or View.ThroneServers or View.ThroneFallback or View.ThroneFallbackChoices
+        || _view == View.IdleBig && ShowHomeThrone || _view == View.Menu && _menuButtons["throne"].Visibility == Visibility.Visible);
 
     void ThroneHome_Click(object sender, RoutedEventArgs e)
     {
@@ -19,6 +19,7 @@ public partial class MainWindow
     {
         HomeThroneButton.Visibility = ShowHomeThrone ? Visibility.Visible : Visibility.Collapsed;
         bool fresh = _throneStatus != null && Environment.TickCount64 - _thronePolledAt <= 7500;
+        MenuThrone.Text = !fresh ? "" : _throneStatus!.Running ? "Вкл." : _throneStatus.Transitioning ? "…" : _throneStatus.State == "idle" ? "Выкл." : "";
         string state = !fresh ? "Нет связи" : _throneStatus!.State switch
         {
             "running" => "Включён", "idle" => "Выключен", "connecting" => "Подключаюсь", "stopping" => "Отключаюсь", _ => "Нет связи"

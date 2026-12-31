@@ -242,7 +242,7 @@ static partial class Program
             Capture("compact.png");
             var island = (FrameworkElement)window.FindName("Island");
             var pill = (FrameworkElement)window.FindName("Pill");
-            Check((bool)Call(window, "BindingHitTest", pill.PointToScreen(new Point(pill.ActualWidth / 2, pill.ActualHeight / 2)))!, "real hit test accepts the compact visible pill");
+            Check((bool)Call(window, "BindingHitTest", pill.PointToScreen(new Point(pill.ActualWidth / 2, pill.Clip.Bounds.Height / 2)))!, "real hit test accepts the compact visible pill");
             Check(!(bool)Call(window, "BindingHitTest", island.PointToScreen(new Point(1, 500)))!, "real hit test excludes transparent host space");
             Set(window, "_hovered", true); Set(window, "_bindingPointerTest", (Func<bool>)(() => true));
             using var native = new HoverHotkeys(new WindowInteropHelper(window).Handle);

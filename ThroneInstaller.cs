@@ -122,7 +122,7 @@ sealed class ThroneInstaller
             long expected = release.Size > 0 ? release.Size : response.Content.Headers.ContentLength ?? 0;
             if (expected < 0 || expected > MaxSize || release.Size > 0 && response.Content.Headers.ContentLength is { } length && length != release.Size) throw new InvalidDataException("Размер установщика изменился");
             using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            long total = 0;
+            long total = 0; int reported = -1;
             await using (var input = await response.Content.ReadAsStreamAsync(stall.Token))
             await using (var output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536, true))
             {
@@ -131,10 +131,14 @@ sealed class ThroneInstaller
                 {
                     stall.CancelAfter(TimeSpan.FromSeconds(30)); total += read;
                     if (total > MaxSize || expected > 0 && total > expected) throw new InvalidDataException("Размер установщика изменился");
-                    await output.WriteAsync(buffer.AsMemory(0, read), stall.Token); sha.AppendData(buffer, 0, read);
-                    if (expected > 0) progress?.Report((int)(total * 100 / expected));
+                    await output.WriteAsync(buffer.AsMemory(0, read), stall.Token).ConfigureAwait(false); sha.AppendData(buffer, 0, read);
+                    if (expected > 0)
+                    {
+                        int percent = (int)(total * 100 / expected);
+                        if (reported != percent) progress?.Report(reported = percent);
+                    }
                 }
-                await output.FlushAsync(stall.Token);
+                await output.FlushAsync(stall.Token).ConfigureAwait(false);
             }
             if (total < 1024 || expected > 0 && total != expected || !CryptographicOperations.FixedTimeEquals(sha.GetHashAndReset(), Convert.FromHexString(release.Sha256))) throw new InvalidDataException("Проверка установщика не пройдена");
             using (var file = File.OpenRead(partial)) if (file.ReadByte() != 'M' || file.ReadByte() != 'Z') throw new InvalidDataException("Некорректный установщик");

@@ -65,6 +65,7 @@ public partial class MainWindow
 
     void LyricBox_SizeChanged(object sender, SizeChangedEventArgs e)
     {
+        CentreLyrics();
         double width = Math.Max(e.NewSize.Width, 2 * LyricFadeEdge);
         LyricMask.EndPoint = new Point(width, 0);
         LyricMaskIn.Offset = LyricFadeEdge / width;
@@ -132,7 +133,7 @@ public partial class MainWindow
 
     void CentreLyrics()
     {
-        MediaView.UpdateLayout();
+        // Use the arranged offsets; LyricBox_SizeChanged follows width changes.
         double boxLeft = VisualTreeHelper.GetOffset(MediaView).X + VisualTreeHelper.GetOffset(LyricBox).X;
         LyricA.Centring.X = (HostWidth - LyricA.IslandWidth) / 2 + LyricBox.Margin.Left - boxLeft;
         LyricB.Centring.X = (HostWidth - LyricB.IslandWidth) / 2 + LyricBox.Margin.Left - boxLeft;

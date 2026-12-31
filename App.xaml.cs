@@ -69,6 +69,8 @@ public partial class App : Application
                     && window.FindName("ThroneView") is FrameworkElement { Height: > 0 }
                     && window.FindName("ThroneGroupRows") != null
                     && window.FindName("ThroneServerRows") != null
+                    && window.FindName("ThroneFallbackView") != null
+                    && window.FindName("FallbackChoiceRows") != null
                     && window.FindName("MixerView") is FrameworkElement { Height: > 0 }
                     && window.FindName("HomeMixerButton") != null
                     && window.FindName("VolumeMixerButton") != null
@@ -98,7 +100,16 @@ public partial class App : Application
             Log(args.Exception);
             args.Handled = true;
         };
-        new MainWindow().Show();
+        var island = new MainWindow();
+        island.Show();
+        // Only a loaded primary instance can adopt a previous installation's startup entry.
+        if (e.Args.Length == 0)
+            _ = Dispatcher.InvokeAsync(() =>
+            {
+                if (!island.IsLoaded || !island.IsVisible) return;
+                Autostart.Current.Reconcile();
+                island.SyncAutostart(false);
+            }, DispatcherPriority.ApplicationIdle);
         if (readyPath != null) _ = Dispatcher.InvokeAsync(() => UpdateHandoff.Acknowledge(readyPath), DispatcherPriority.ApplicationIdle);
         _ = UpdateHandoff.CleanCompletedAsync();
     }

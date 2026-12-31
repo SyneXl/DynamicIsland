@@ -207,11 +207,7 @@ public partial class MainWindow
 
     void FitMediaViews(double w, double h)
     {
-        if (_view == View.Media)
-        {
-            MediaView.Width = w;
-            CentreLyrics();
-        }
+        if (_view == View.Media && MediaView.Width != w) MediaView.Width = w;
         if (_view != View.MediaBig) return;
 
         MediaBigView.Height = Math.Max(h, PlayerHeight);

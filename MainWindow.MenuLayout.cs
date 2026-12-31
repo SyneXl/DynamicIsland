@@ -267,6 +267,7 @@ public partial class MainWindow
         {
             View.MenuLayout => MenuEditorScroll,
             View.Bindings => BindingScroll,
+            View.ThroneFallbackChoices => FallbackChoicesScroll,
             View.Menu => MenuScroll,
             View.Mixer => MixerScroll,
             View.ShelfNote => ShelfNoteScroll,

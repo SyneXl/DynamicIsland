@@ -83,7 +83,7 @@ static partial class Program
         var profiles = new[] { new ThroneProfile(1, 1, "Failed", -1, "vless", false), new ThroneProfile(2, 1, "Untested", 0, "vless", false), new ThroneProfile(3, 1, "Fast", 25, "vless", false), new ThroneProfile(4, 1, "Slow", 100, "vless", false), new ThroneProfile(5, 1, "Broken TUN", -2, "vless", false) };
         Check(ThroneData.Sorted(profiles, true).Select(p => p.Id).SequenceEqual([3, 4, 2, 5, 1]), "latency sort puts working first, unknown next, failed last");
         Check(ThroneData.Sorted(profiles, false).SequenceEqual(profiles), "original Throne server order remains available");
-        Check(ThroneData.LatencyText(-2) == "Недоступен" && ThroneData.LatencyText(0) == "—", "test failures are not displayed as negative ping");
+        Check(ThroneData.LatencyText(-2) == "Только TCP" && ThroneData.LatencyText(-4) == "Зависает" && ThroneData.LatencyText(-3) == "Нет данных" && ThroneData.LatencyText(0) == "—", "test failures are not displayed as negative ping");
         Check(!ThroneStatus.Parse(ThroneJson("{\"state\":\"connecting\",\"profile\":null,\"last_profile_id\":1}")).Running, "connecting response is not successful connection");
         Check(ThronePreferences.Parse("broken") == new ThronePreferences(), "broken preferences recover without changing Throne");
         Check(ThronePreferences.Parse("{\"Group\":7,\"Profile\":9}").ShowOnHome, "existing preferences enable the home shortcut for compatible installations without migration writes");
@@ -226,6 +226,8 @@ static partial class Program
             while (typeof(MainWindow).GetField("_networkStart", Private)!.GetValue(window) != null && Environment.TickCount64 < deadline) Pump(10);
         }
         void Complete(Task task) { while (!task.IsCompleted) Pump(10); task.GetAwaiter().GetResult(); }
+        Set(window, "_fallbackOptions", new ThroneFallbackOptions());
+        Set(window, "_hovered", true); // Keep the off-screen list open during ping and scroll checks.
         var fake = new ThroneFakeApi();
         Set(window, "_zapretSystem", new FakeZapretSystem());
         Set(window, "_throneApi", fake); Set(window, "_throneInstallation", new ThroneDiscoveryResult(null, null, true, true, null, null));
@@ -248,6 +250,13 @@ static partial class Program
         ((Button)((StackPanel)window.FindName("ThroneServerRows")).Children[1]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         while (typeof(MainWindow).GetField("_networkStart", Private)!.GetValue(window) != null) Pump(10);
         Check(fake.Profile == 12 && fake.Requests.Last().Method == "PUT", "server choice switches the running VPN via API");
+        fake.Profile = 11; fake.State = "running"; Pump(450);
+        var chosen = (ThronePreferences)typeof(MainWindow).GetField("_thronePreferences", Private)!.GetValue(window)!;
+        Check(chosen.Profile == 11 && typeof(MainWindow).GetField("_pendingThroneProfile", Private)!.GetValue(window) == null &&
+            ((TextBlock)window.FindName("ThroneState")).Text == "Включён", "failed switch returns to confirmed server without saving the requested profile");
+        Page("ThroneServers"); Call(window, "FillThroneServers");
+        ((Button)((StackPanel)window.FindName("ThroneServerRows")).Children[1]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        while (typeof(MainWindow).GetField("_networkStart", Private)!.GetValue(window) != null) Pump(10);
         fake.State = "running"; Complete((Task)Call(window, "RefreshThroneAsync", false)!); Click("ThroneAction");
         Check(fake.Requests.Last().Method == "DELETE" && fake.Requests.Last().Path == "/v1/connection", "pause stops only the API's connection, not another VPN or process");
         fake.State = "idle"; Complete((Task)Call(window, "RefreshThroneAsync", false)!); Page("ThroneServers"); Call(window, "FillThroneServers");
@@ -267,7 +276,45 @@ static partial class Program
         Click("ThronePing"); Click("ThronePing");
         while ((bool)typeof(MainWindow).GetField("_throneTesting", Private)!.GetValue(window)!) Pump(20);
         Check(fake.JobCancelled && fake.Requests.Any(r => r.Method == "DELETE" && r.Path == "/v1/tests/41"), "cancel touches only the latency job created by this island");
+        Set(window, "_pingLimit", TimeSpan.FromMilliseconds(120));
+        Click("ThronePing");
+        Check(((Button)window.FindName("ThroneCancelPing")).Visibility == Visibility.Visible &&
+            ((Button)window.FindName("ThroneServerButton")).IsEnabled, "pending test remains accessible and cancellable from the main page");
+        Complete((Task)Call(window, "RefreshThroneAsync", false)!);
+        Check(fake.Requests.Last().Path == "/v1/status", "status stays fresh during manual ping");
+        Pump(300);
+        Check(fake.JobCancelled && ((Button)window.FindName("ThroneCancelPing")).Visibility == Visibility.Collapsed &&
+            ((TextBlock)window.FindName("ThroneServerNote")).Text == "Время проверки истекло", "manual job deadline cancels the owned test and releases controls");
+        Set(window, "_pingLimit", TimeSpan.FromMinutes(3));
+        Set(window, "_throneMessage", "");
         mutations = fake.Requests.Count(r => r.Method != "GET");
+        var beforeList = typeof(MainWindow).GetField("_throneProfiles", Private)!.GetValue(window)!;
+        var many = Enumerable.Range(1,3745).Select(id => new ThroneProfile(id, 1, "FI Helsinki " + id.ToString("D4"), 42, "vless", false)).ToArray();
+        Set(window, "_throneProfiles", many);
+        var filter = (TextBox)window.FindName("ThroneServerFilter"); filter.Clear(); Pump(100);
+        var rows = (StackPanel)window.FindName("ThroneServerRows");
+        var scroll = (ScrollViewer)window.FindName("ThroneServersScroll");
+        Check(rows.Children.Count < 25 && scroll.ScrollableHeight > 170000, "large groups create only visible rows plus overscan");
+        scroll.ScrollToEnd(); Pump(150);
+        Console.WriteLine($"Scroll={scroll.VerticalOffset}/{scroll.ScrollableHeight} rows={string.Join(",",rows.Children.OfType<Button>().Select(b=>b.Tag))}");
+        Check(rows.Children.OfType<Button>().Any(b => (int)b.Tag == 3745), "last server remains reachable in groups beyond 300");
+        Capture("servers-bottom.png");
+        foreach (int n in new[] { 1000, 3745 })
+        {
+            Set(window, "_throneProfiles", many.Take(n).ToArray());
+            List<double> samples = [], alloc = [];
+            for(int i=0;i<5;i++)
+            {
+                var timer = Stopwatch.StartNew(); long start = GC.GetAllocatedBytesForCurrentThread();
+                filter.Text = i%2 == 0 ? "Hel" : "He"; window.UpdateLayout();
+                samples.Add(timer.Elapsed.TotalMilliseconds); alloc.Add((GC.GetAllocatedBytesForCurrentThread()-start)/1048576d); Pump(40);
+            }
+            Console.WriteLine($"Search {n} rows: median={samples.Order().ElementAt(2):F1}ms alloc={alloc.Order().ElementAt(2):F2}MiB");
+        }
+        Check(typeof(MainWindow).GetField("_view", Private)!.GetValue(window)!.ToString() == "ThroneServers", "large list was measured on the visible page");
+        filter.Text = "3745"; Pump(50);
+        Check(rows.Children.Count == 1 && (int)((Button)rows.Children[0]).Tag == 3745, "filter after scrolling resets viewport");
+        Set(window, "_throneProfiles", beforeList); filter.Clear();
         Page("ThroneGroups"); Call(window, "FillThroneGroups"); Capture("throne-groups.png");
         ((Button)((StackPanel)window.FindName("ThroneGroupRows")).Children[1]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Check(((TextBlock)window.FindName("ThroneGroupText")).Text == "Subscription Two" && fake.Requests.Count(r => r.Method != "GET") == mutations, "group selection only changes browsing and next-start preference");

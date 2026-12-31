@@ -34,6 +34,7 @@ static class ThroneDiscovery
             .Where(p => !string.IsNullOrWhiteSpace(p)).Cast<string>().Distinct(StringComparer.OrdinalIgnoreCase);
         bool capable = executable != null && HasApi(executable);
         if (!capable) return new(executable, preferences.DataDirectory, false, false, null, null);
+        ThroneDiscoveryResult? disabled = null;
         foreach (string root in candidates)
         {
             string db = Path.Combine(root, "config", "throne.db");
@@ -46,7 +47,12 @@ static class ThroneDiscovery
                 bool schema = settings.ContainsKey("remote_api_enable");
                 if (!schema) continue;
                 bool enabled = settings.GetValueOrDefault("remote_api_enable") == "true";
-                if (!enabled) return new(executable, root, capable, false, null, null);
+                if (!enabled)
+                {
+                    disabled ??= new(executable, root, capable, false, null, null);
+                    if (preferences.DataDirectory != null || preferences.Executable != null || pinned != null) return disabled;
+                    continue;
+                }
                 int port = int.TryParse(settings.GetValueOrDefault("remote_api_port"), out int p) && p is > 0 and <= 65535 ? p : 9095;
                 string key = settings.GetValueOrDefault("remote_api_key", "");
                 if (key.Length == 0 && File.Exists(Path.Combine(root, "config", "api.key"))) key = File.ReadAllText(Path.Combine(root, "config", "api.key"));
@@ -55,6 +61,7 @@ static class ThroneDiscovery
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { }
         }
+        if (disabled != null) return disabled;
         // Headless installs keep a key file rather than a GUI setting.
         if (preferences.DataDirectory is { } data && File.Exists(Path.Combine(data, "config", "api.key")))
         {

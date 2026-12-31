@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
 using static DynamicIsland.Motion;
 
 namespace DynamicIsland;
@@ -9,7 +10,7 @@ namespace DynamicIsland;
 public partial class MainWindow
 {
     const double PageSlideDistance = 56;
-    const double ViewBlur = 12;
+    const double ViewBlur = 6;
     const double FadeOutScale = 0.9, FadeInScale = 0.86;
     static readonly TimeSpan RowStagger = TimeSpan.FromMilliseconds(28);
     static readonly TimeSpan FadeInDelay = TimeSpan.FromMilliseconds(70);
@@ -28,14 +29,17 @@ public partial class MainWindow
 
     bool IsCurrent(FrameworkElement view) => view == Shared ? MediaSpots.ContainsKey(_view) : _views[_view] == view;
 
+    readonly HashSet<FrameworkElement> _exitingViews = [];
+
     void SwitchView(FrameworkElement next, int direction)
     {
         foreach (FrameworkElement view in _views.Values)
         {
-            if (view == next || view.Visibility != Visibility.Visible) continue;
+            if (view == next || view.Visibility != Visibility.Visible || _exitingViews.Contains(view)) continue;
             if (direction == 0) FadeOut(view);
             else SlideOut(view, direction);
         }
+        _exitingViews.Remove(next);
         if (direction == 0) FadeIn(next);
         else SlideIn(next, direction);
     }
@@ -81,32 +85,39 @@ public partial class MainWindow
     void FadeOut(FrameworkElement view)
     {
         view.IsHitTestVisible = false;
-        view.AnimateBlur(0, ViewBlur, Ms(170), keep: true);
+        view.AnimateBlur((view.Effect as BlurEffect)?.Radius ?? 0, ViewBlur, Ms(170), keep: true);
         FadeScaleOf(view).AnimateScale(new DoubleAnimation(FadeOutScale, Ms(170)) { EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseIn } });
         HideWhenFaded(view, Ms(140));
     }
 
     void FadeIn(FrameworkElement view)
     {
+        // A quick reversal should continue from the current opacity and scale,
+        // not wait another 70 ms or jump back to a fully blurred starting frame.
+        _exitingViews.Remove(view);
         bool fresh = IsHidden(view);
+        var delay = fresh ? FadeInDelay : TimeSpan.Zero;
         view.Visibility = Visibility.Visible;
         view.IsHitTestVisible = true;
         OffsetOf(view).BeginAnimation(TranslateTransform.XProperty, null);
 
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-        view.AnimateBlur(ViewBlur, 0, Ms(300), ease, FadeInDelay);
-        var grow = new DoubleAnimation(1, Ms(380)) { BeginTime = FadeInDelay, EasingFunction = ease };
+        double blur = fresh ? ViewBlur : (view.Effect as BlurEffect)?.Radius ?? 0;
+        if (blur > 0) view.AnimateBlur(blur, 0, Ms(240), ease, delay);
+        else view.Effect = null;
+        var grow = new DoubleAnimation(1, Ms(380)) { BeginTime = delay, EasingFunction = ease };
         if (fresh) grow.From = FadeInScale;
         FadeScaleOf(view).AnimateScale(grow);
-        view.BeginAnimation(OpacityProperty, new DoubleAnimation(1, Ms(240)) { BeginTime = FadeInDelay });
+        view.BeginAnimation(OpacityProperty, new DoubleAnimation(1, Ms(240)) { BeginTime = delay });
     }
 
     void HideWhenFaded(FrameworkElement view, Duration time)
     {
+        _exitingViews.Add(view);
         var fade = new DoubleAnimation(0, time);
         fade.Completed += (_, _) =>
         {
-            if (IsCurrent(view)) return;
+            if (!_exitingViews.Remove(view) || IsCurrent(view)) return;
             view.Visibility = Visibility.Collapsed;
             view.Effect = null;
         };

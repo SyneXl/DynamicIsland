@@ -33,6 +33,8 @@ static partial class Program
         if (args is ["--tooltip-tests", var tooltipOutput]) return ToolTipTests(tooltipOutput);
         if (args is ["--tooltip-layer-probe", var tooltipLayer]) return ToolTipLayerProbe(tooltipLayer);
         if (args is ["--tooltip-preview", var tooltipPreview]) return ToolTipPreview(tooltipPreview);
+        if (args is ["--autostart-tests", var previousExe, var currentExe]) return AutostartTests(previousExe, currentExe);
+        if (args is ["--motion-tests", var outputMotion]) return MotionTests(outputMotion);
         if (args is ["--updater-tests"]) return UpdaterTests().GetAwaiter().GetResult();
         if (args is ["--release-notes-tests", var notesOutput]) return ReleaseNotesTests(notesOutput);
         if (args is ["--bindings-tests", var bindingsOutput]) return BindingsTests(bindingsOutput);
@@ -52,6 +54,7 @@ static partial class Program
         if (args is ["--mixer-parity-tests", var parityOutput]) return MixerParityTests(parityOutput);
         if (args is ["--native-mixer-parity", var nativeParityOutput]) return NativeMixerParity(nativeParityOutput);
         if (args is ["--throne-tests", var throneOutput]) return ThroneTests(throneOutput);
+        if (args is ["--fallback-tests", var fallbackOutput]) return ThroneFallbackTests(fallbackOutput);
         if (args is ["--network-conflict-tests", var conflictOutput]) return NetworkConflictTests(conflictOutput);
         if (args is ["--throne-readonly", var throneReadOutput]) return ThroneReadOnly(throneReadOutput);
         if (args is ["--throne-home-readonly", var throneHomeReadOutput]) return ThroneHomeReadOnly(throneHomeReadOutput);

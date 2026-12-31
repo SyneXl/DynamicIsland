@@ -110,7 +110,7 @@ sealed class ThroneApi(ThroneEndpoint endpoint) : IThroneApi
     public async Task<JsonElement> CallAsync(string method, string path, object? body = null, Dictionary<string, string>? query = null, CancellationToken cancel = default)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-        timeout.CancelAfter(TimeSpan.FromSeconds(40));
+        timeout.CancelAfter(TimeSpan.FromSeconds(path == "/v1/status" ? 3 : path == "/v1/connection" ? 6 : 12));
         using var tcp = new TcpClient();
         byte[]? sendKey = null, receiveKey = null;
         try
@@ -118,26 +118,26 @@ sealed class ThroneApi(ThroneEndpoint endpoint) : IThroneApi
             using (var connect = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token))
             {
                 connect.CancelAfter(TimeSpan.FromSeconds(3));
-                await tcp.ConnectAsync(IPAddress.Parse(endpoint.Address), endpoint.Port, connect.Token);
+                await tcp.ConnectAsync(IPAddress.Parse(endpoint.Address), endpoint.Port, connect.Token).ConfigureAwait(false);
             }
             using var stream = tcp.GetStream();
             byte[] client = RandomNumberGenerator.GetBytes(16), server = new byte[16];
             using (var hello = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token))
             {
                 hello.CancelAfter(TimeSpan.FromSeconds(3));
-                await stream.WriteAsync(new byte[] { 1 }.Concat(client).ToArray(), hello.Token);
-                await stream.ReadExactlyAsync(server, hello.Token);
+                await stream.WriteAsync(new byte[] { 1 }.Concat(client).ToArray(), hello.Token).ConfigureAwait(false);
+                await stream.ReadExactlyAsync(server, hello.Token).ConfigureAwait(false);
             }
             sendKey = ThroneWire.Derive(endpoint.Secret, server, client, true);
             receiveKey = ThroneWire.Derive(endpoint.Secret, server, client, false);
             byte[] payload = JsonSerializer.SerializeToUtf8Bytes(new { method, path, query, body }, new JsonSerializerOptions { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull });
             if (payload.Length + 16 > ThroneWire.MaxRequest) throw new InvalidDataException();
-            await stream.WriteAsync(ThroneWire.Seal(sendKey, 0, payload), timeout.Token);
-            byte[] header = new byte[4]; await stream.ReadExactlyAsync(header, timeout.Token);
+            await stream.WriteAsync(ThroneWire.Seal(sendKey, 0, payload), timeout.Token).ConfigureAwait(false);
+            byte[] header = new byte[4]; await stream.ReadExactlyAsync(header, timeout.Token).ConfigureAwait(false);
             uint size = BinaryPrimitives.ReadUInt32BigEndian(header);
             if (size < 16 || size > ThroneWire.MaxResponse) throw new InvalidDataException("Слишком большой ответ Throne");
             byte[] frame = new byte[size + 4]; header.CopyTo(frame, 0);
-            await stream.ReadExactlyAsync(frame.AsMemory(4), timeout.Token);
+            await stream.ReadExactlyAsync(frame.AsMemory(4), timeout.Token).ConfigureAwait(false);
             byte[] plain = ThroneWire.Open(receiveKey, 0, frame);
             try
             {
@@ -159,28 +159,55 @@ sealed class ThroneApi(ThroneEndpoint endpoint) : IThroneApi
     }
 }
 
-sealed record ThroneGroup(int Id, string Name, bool Subscription, int Count);
-sealed record ThroneProfile(int Id, int Group, string Name, int Latency, string Type, bool Running);
-sealed record ThroneStatus(string State, int ProfileId, string ProfileName, int LastProfileId)
+sealed record ThroneGroup(int Id, string Name, bool Subscription, int Count, long UpdatedAt = 0);
+sealed record ThroneProfile(int Id, int Group, string Name, int Latency, string Type, bool Running, string? Identity = null);
+sealed record ThroneStatus(string State, int ProfileId, string ProfileName, int LastProfileId, string Version = "")
 {
     public bool Running => State == "running";
     public bool Transitioning => State is "connecting" or "stopping";
     public static ThroneStatus Parse(JsonElement json) => new(json.GetProperty("state").GetString() ?? "unknown",
         json.TryGetProperty("profile", out var p) && p.ValueKind == JsonValueKind.Object ? p.GetProperty("id").GetInt32() : -1,
         p.ValueKind == JsonValueKind.Object ? p.GetProperty("name").GetString() ?? "" : "",
-        json.TryGetProperty("last_profile_id", out var last) ? last.GetInt32() : -1);
+        json.TryGetProperty("last_profile_id", out var last) ? last.GetInt32() : -1, json.TryGetProperty("version", out var version) ? version.GetString() ?? "" : "");
 }
 
 static class ThroneData
 {
     public static ThroneGroup[] Groups(JsonElement body) => body.GetProperty("groups").EnumerateArray()
         .Where(g => !g.GetProperty("archived").GetBoolean())
-        .Select(g => new ThroneGroup(g.GetProperty("id").GetInt32(), g.GetProperty("name").GetString() ?? "", g.GetProperty("subscription").GetBoolean(), g.GetProperty("profile_count").GetInt32())).ToArray();
+        .Select(g => new ThroneGroup(g.GetProperty("id").GetInt32(), g.GetProperty("name").GetString() ?? "", g.GetProperty("subscription").GetBoolean(), g.GetProperty("profile_count").GetInt32(), g.TryGetProperty("updated_at", out var at) ? at.GetInt64() : 0)).ToArray();
     public static ThroneProfile[] Profiles(JsonElement body) => body.GetProperty("profiles").EnumerateArray()
-        .Select(p => new ThroneProfile(p.GetProperty("id").GetInt32(), p.GetProperty("group").GetInt32(), p.GetProperty("name").GetString() ?? "",
-            p.GetProperty("latency_ms").GetInt32(), p.GetProperty("type").GetString() ?? "", p.GetProperty("running").GetBoolean())).ToArray();
+        .Select(p =>
+        {
+            int group = p.GetProperty("group").GetInt32();
+            string name = p.GetProperty("name").GetString() ?? "", type = p.GetProperty("type").GetString() ?? "";
+            // The compact 1.5 listing has no address. Never identify a replacement by name alone.
+            string? identity = null;
+            if (p.TryGetProperty("address", out var a) && a.GetString() is { Length: > 0 } address)
+                identity = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { group, type, name, address })))[..32];
+            return new ThroneProfile(p.GetProperty("id").GetInt32(), group, name,
+                p.TryGetProperty("latency_ms", out var ms) ? ms.GetInt32() : 0, type,
+                p.TryGetProperty("running", out var running) && running.GetBoolean(), identity);
+        }).ToArray();
+
+    public static async Task<ThroneProfile[]> ReadProfiles(IThroneApi api, CancellationToken token,
+        bool brief = false, int? group = null, int[]? ids = null)
+    {
+        if (ids is { Length: 0 }) return [];
+        var query = new Dictionary<string, string>();
+        if (brief) query["fields"] = "id,group,name,type";
+        if (group.HasValue) query["group"] = group.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (ids != null) query["ids"] = string.Join(",", ids);
+        var body = await api.CallAsync("GET", "/v1/profiles", query: query.Count > 0 ? query : null, cancel: token).ConfigureAwait(false);
+        var profiles = Profiles(body);
+        token.ThrowIfCancellationRequested();
+        return profiles;
+    }
     public static ThroneProfile[] Sorted(IEnumerable<ThroneProfile> profiles, bool latency) => latency
         ? profiles.OrderBy(p => p.Latency > 0 ? 0 : p.Latency == 0 ? 1 : 2).ThenBy(p => p.Latency > 0 ? p.Latency : 0).ThenBy(p => p.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(p => p.Id).ToArray()
         : profiles.ToArray();
-    public static string LatencyText(int ms) => ms > 0 ? $"{ms} мс" : ms == 0 ? "—" : "Недоступен";
+    public static string LatencyText(int ms) => ms switch
+    {
+        > 0 => $"{ms} мс", 0 => "—", -2 => "Только TCP", -3 => "Нет данных", -4 => "Зависает", _ => "Недоступен"
+    };
 }

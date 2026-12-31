@@ -27,7 +27,13 @@ public partial class MainWindow
     // No background mutual exclusion: "Нет" explicitly permits both programs.
     async Task<bool> StartNetworkAsync(NetworkApp target, int profile = -1, bool replaceRunning = false)
     {
-        if (_networkStart != null || _zapretBusy || _throneBusy || _throneTesting || _throneClosed) return false;
+        if (_networkStart != null || _zapretBusy || _throneClosed) return false;
+        if (_throneBusy || _throneTesting)
+        {
+            if (target == NetworkApp.Zapret) { _zapretMessage = _throneTesting ? "Сначала останови проверку пинга в Throne" : "Throne переключается"; SyncZapret(); }
+            return false;
+        }
+        int expected = _throneStatus?.ProfileId ?? -1;
         _networkStart = target; _networkStartCancelled = _networkStartApproved = false;
         int selectedProfile = profile >= 0 ? profile : _thronePreferences.Profile;
         string? selectedRoot = _zapretRoot, selectedStrategy = _zapretStrategy;
@@ -38,7 +44,19 @@ public partial class MainWindow
         {
             // Do not stop the other program for a stale Play button if this one
             // has already been started outside the island.
+            await PauseThroneFallbackAsync();
+            if (NetworkStartAbandoned) return false;
             bool alreadyActive = await ReadNetworkActiveAsync(target);
+            if (target == NetworkApp.Throne && replaceRunning)
+            {
+                if (NetworkStartAbandoned || _throneStatus?.Running != true || _throneStatus.ProfileId != expected)
+                {
+                    _throneMessage = "Подключение изменилось в Throne";
+                    return false;
+                }
+                _networkStartApproved = true;
+                return await ChangeThroneAsync(true, selectedProfile);
+            }
             if (alreadyActive && !replaceRunning) return true;
             var other = target == NetworkApp.Throne ? NetworkApp.Zapret : NetworkApp.Throne;
             bool conflict = !alreadyActive && await ReadNetworkActiveAsync(other);
@@ -97,7 +115,12 @@ public partial class MainWindow
         }
         if (_throneApi == null) await RefreshThroneAsync(true);
         else await RefreshThroneAsync(false);
-        if (_throneApi == null) return false; // No API integration to control.
+        if (_throneApi == null)
+        {
+            if (_networkStart == NetworkApp.Throne || _throneInstallation?.Capable == true && _isThroneProcessRunning())
+                throw new IOException("Не удалось проверить Throne. Включи API или закрой Throne.");
+            return false;
+        }
         if (_throneStatus == null)
         {
             // An installed, closed client is normal. Never treat an unreachable
@@ -201,7 +224,7 @@ public partial class MainWindow
         foreach (var button in new[] { ThroneAction, ThroneRefresh, ThroneGroupButton, ThroneServerButton, ThronePing,
             ThroneBrowse, ThroneDataFolder, ZapretAction, ZapretRefresh, ZapretApply, ZapretCleanup, ZapretFolderButton, ZapretStrategyButton }) button.IsEnabled = false;
         foreach (var rows in new[] { ThroneGroupRows, ThroneServerRows })
-            foreach (Button row in rows.Children.OfType<Button>()) row.IsEnabled = false;
+            rows.IsEnabled = false;
         if (!asking)
         {
             if (_networkStart == NetworkApp.Throne) { ThroneState.Text = _networkStartStage; ThronePlay.Visibility = ThronePause.Visibility = Visibility.Collapsed; ThroneBusyIcon.Visibility = Visibility.Visible; }

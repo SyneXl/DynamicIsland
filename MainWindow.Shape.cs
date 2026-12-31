@@ -1,6 +1,5 @@
 using System.Windows;
 using System.Windows.Media;
-using System.Windows.Media.Effects;
 
 namespace DynamicIsland;
 
@@ -19,8 +18,6 @@ public partial class MainWindow
     const double BubbleEdgePadding = 12;
     const double ShelfBubblePadding = 13, ShelfBubblePaddingWithTimer = 10;
     const double MinViewScale = 0.5, MaxViewScale = 1.15;
-    const double MotionBlurSpeed = 650;
-    const double MaxMotionBlur = 4, MinMotionBlur = 0.1;
     const double CacheScaleTolerance = 0.001;
     const double ShadowReach = 100;
     static readonly TimeSpan GlassTime = TimeSpan.FromMilliseconds(300);
@@ -32,7 +29,6 @@ public partial class MainWindow
     readonly Spring _lyricSnapX = new(0, 200, 28), _lyricSnapY = new(0, 200, 28);
     readonly Spring _bubbleRecord = new(0, 260, 24), _bubbleTimer = new(0, 260, 24), _bubbleShelf = new(0, 260, 24), _shelfBubbleWidth = new(ShelfBubbleWidth, 260, 24);
     readonly Spring _bubbleUpdate = new(0, 260, 24);
-    readonly BlurEffect _motionBlur = new() { Radius = 0, RenderingBias = RenderingBias.Performance };
     readonly FrameLoop _shapeLoop;
     readonly Glass _glass;
     readonly Spring[] _springs;
@@ -128,25 +124,23 @@ public partial class MainWindow
         double scale = Math.Max(_scale.Value, MinScale), size = Math.Max(_userScale.Value, MinScale);
         double dpi = VisualTreeHelper.GetDpi(this).DpiScaleY;
 
-        Pill.Width = w;
-        Pill.Height = h;
-        Pill.CornerRadius = new CornerRadius(r);
         Shadow.Opacity = IsPassiveAppearance ? 0 : Math.Clamp((h - CompactMaxHeight) / ShadowFadeHeight, 0, 1);
         if (pill != _clipRect || r != _clipRadius)
         {
             _clipRect = pill;
             _clipRadius = r;
-            Host.Clip = Shared.Clip = Shadow.Data = Squircle.Of(pill, r);
-            Shadow.Clip = _glass.IsOn ? Around(Shadow.Data) : null;
+            var outline = Squircle.Of(pill, r);
+            Host.Clip = Shared.Clip = Pill.Clip = outline;
+            Shadow.Data = outline;
+            Shadow.Clip = _glass.IsOn ? Around(outline) : null;
         }
 
         FitMediaViews(w, h);
         if (_morphing) FitViews(w, h);
-        ApplyMotionBlur();
-        ApplyShelfScroll();
-        ApplyLookScroll();
-        ApplyUpdateNotesScroll();
-        StretchVolumeBar();
+        if (ShelfView.Visibility == Visibility.Visible) ApplyShelfScroll();
+        if (LookView.Visibility == Visibility.Visible) ApplyLookScroll();
+        if (ReleaseNotesPage.Visibility == Visibility.Visible) ApplyUpdateNotesScroll();
+        if (VolumeView.Visibility == Visibility.Visible) StretchVolumeBar();
 
         IslandScale.ScaleX = IslandScale.ScaleY = scale;
         RootSize.ScaleX = RootSize.ScaleY = size;
@@ -154,8 +148,8 @@ public partial class MainWindow
         RootLean.X = Math.Round(_leanX.Value * size * dpi) / (size * dpi);
         SharpenLyricCache(dpi);
 
-        PlaceCoverAndBars(pill);
-        PlaceNavigation(pill);
+        if (Shared.Visibility == Visibility.Visible) PlaceCoverAndBars(pill);
+        if (PageNext.Visibility == Visibility.Visible) PlaceNavigation(pill);
         PlaceBubble(pill, r, scale);
         CutGlass(dpi);
         // The hint/page itself can resize under a stationary selection. Recheck
@@ -227,14 +221,6 @@ public partial class MainWindow
         ApplyShape();
     }
 
-    void ApplyMotionBlur()
-    {
-        double speed = Math.Sqrt(_width.Velocity * _width.Velocity + _height.Velocity * _height.Velocity);
-        double smear = _morphing && _grab == Grab.None ? Math.Min(speed / MotionBlurSpeed, MaxMotionBlur) : 0;
-        _motionBlur.Radius = smear;
-        Host.Effect = smear > MinMotionBlur ? _motionBlur : null;
-    }
-
     void PlaceBubble(Rect pill, double r, double scale)
     {
         double split = _bubbleSplit.Value, bubble = Math.Max(_bubbleScale.Value, MinScale);
@@ -297,6 +283,5 @@ public partial class MainWindow
         if (!_morphing || _grab == Grab.Pull) return;
         _morphing = false;
         foreach (FrameworkElement view in _views.Values) FitView(view, 1, 0);
-        Host.Effect = null;
     }
 }

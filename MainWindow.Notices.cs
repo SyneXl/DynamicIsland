@@ -20,6 +20,8 @@ public partial class MainWindow
 
         bool shown = _view == View.Notice;
         Color color = tint.Color;
+        NoticeFlag.Code = null;
+        NoticeIcon.Visibility = System.Windows.Visibility.Visible;
         NoticeIcon.Kind = icon;
         NoticeIcon.Fill = tint;
         NoticeBack.Background = new SolidColorBrush(Color.FromArgb((byte)(color.A * NoticeBackgroundAlpha), color.R, color.G, color.B));

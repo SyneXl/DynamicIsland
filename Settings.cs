@@ -92,6 +92,14 @@ static class Settings
         return true;
     }
     static ThronePreferences _throne = ThronePreferences.Parse(Read("Throne", ""));
+    static ThroneFallbackOptions _throneFallback = ThroneFallbackOptions.Parse(Read("ThroneFallback", ""));
+    public static ThroneFallbackOptions ThroneFallback => _throneFallback;
+    public static bool TrySetThroneFallback(ThroneFallbackOptions value)
+    {
+        if (!Write("ThroneFallback", value.Serialize(), RegistryValueKind.String)) return false;
+        _throneFallback = value;
+        return true;
+    }
     public static ThronePreferences Throne => _throne;
     public static bool TrySetThrone(ThronePreferences value)
     {

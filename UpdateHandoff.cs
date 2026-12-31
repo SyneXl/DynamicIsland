@@ -11,7 +11,7 @@ static class UpdateHandoff
 {
     internal sealed record Plan(string Target, string Payload, string Sha256, string Version,
         string OriginalSha256, int ParentPid, long ParentStarted, string[]? TestArguments = null, ReleaseNotesSnapshot? Notes = null);
-    static string UpdatesRoot => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DynamicIsland", "Updates");
+    internal static string UpdatesRoot => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DynamicIsland", "Updates");
     public static string NewFolder()
     {
         string folder = Path.Combine(UpdatesRoot, Guid.NewGuid().ToString("N"));

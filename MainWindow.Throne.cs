@@ -26,7 +26,17 @@ public partial class MainWindow
     bool _throneObservedRunning;
     Task? _throneRefreshTask;
     bool _throneLoading, _throneBusy, _throneTesting, _throneDownloading, _throneClosed, _throneReadError, _throneConnectionRefused;
-    int? _throneJob;
+    CancellationTokenSource? _pingCancel;
+    Task? _pingTask;
+    TimeSpan _pingLimit = TimeSpan.FromMinutes(3);
+    bool _discovering, _discoverQueued, _catalogValid;
+    long _catalogAt;
+    readonly Dictionary<int, long> _detailsAt = [];
+    int _serverCount, _serverGroup = -1;
+    string _lastFilter = "";
+    int? _pendingThroneProfile;
+    long _transitionDeadline;
+    readonly DelayedAction _quickStatus;
     long _thronePolledAt;
     string _throneMessage = "";
     ThroneInstallerFile? _throneInstallerFile;
@@ -40,35 +50,149 @@ public partial class MainWindow
     {
         Closed += (_, _) =>
         {
-            _throneClosed = true; _throneLifetime.Cancel();
+            _throneClosed = true; _quickStatus.Cancel(); _throneLifetime.Cancel();
             _networkConflictAnswer?.TrySetResult(null);
-            _throneInstallation?.Endpoint?.Dispose();
+            var endpoint = _throneInstallation?.Endpoint;
+            var pending = Task.WhenAll(_fallbackTask ?? Task.CompletedTask, _pingTask ?? Task.CompletedTask, _throneRefreshTask ?? Task.CompletedTask);
+            if (!pending.IsCompleted)
+                _ = pending.ContinueWith(_ => endpoint?.Dispose(), TaskScheduler.Default);
+            else endpoint?.Dispose();
         };
         if (!App.SmokeTest) Loaded += async (_, _) => await RefreshThroneAsync(true);
         SyncThrone();
     }
 
-    async void ThroneRow_Click(object sender, RoutedEventArgs e) { ShowPanel(Panel.Throne); await RefreshThroneAsync(true); }
+    async void ThroneRow_Click(object sender, RoutedEventArgs e) { ShowPanel(Panel.Throne); await OpenThroneAsync(); }
     async void ThroneRefresh_Click(object sender, RoutedEventArgs e) { _throneMessage = ""; await RefreshThroneAsync(true); }
     void ThroneBack_Click(object sender, RoutedEventArgs e) { ShowPanel(Panel.Throne); SyncThrone(); }
+    Task OpenThroneAsync()
+    {
+        if (_throneTesting) return RefreshThroneAsync(false);
+        if (_throneApi == null || _throneReadError) return RefreshThroneAsync(true);
+        return RefreshThroneAsync(false);
+    }
+
+    void RearmThroneCollapse()
+    {
+        if (!_throneClosed && !_hovered && _panel != Panel.None && !RetainMenuForPointer())
+            _collapseTimeout.Start(CollapseDelay);
+    }
+
+    async void QuickThroneStatus()
+    {
+        if (_throneClosed || _throneStatus?.Transitioning != true) return;
+        if (Environment.TickCount64 > _transitionDeadline)
+        {
+            _throneMessage = "Throne ещё переключается";
+            SyncThrone(); return;
+        }
+        await RefreshThroneAsync(false);
+        if (!_throneClosed && _throneStatus?.Transitioning == true) _quickStatus.Start(TimeSpan.FromMilliseconds(250));
+    }
+
     void PollThrone()
     {
         // While this page is open, also notice installs and API setup changes.
         // Healthy connections only need their lightweight status request.
         bool discover = _throneApi == null || _throneReadError || _throneInstallation?.Capable != true;
-        if (!_throneBusy && !_throneLoading && !_throneTesting && !_throneClosed
+        if (!_throneBusy && !_throneLoading && !_throneClosed && !(_throneTesting && discover)
             && Environment.TickCount64 - _thronePolledAt > (discover ? 5000 : 2000))
             _ = RefreshThroneAsync(discover);
     }
     Task RefreshThroneAsync(bool discover)
     {
-        if (_throneClosed || _throneBusy) return Task.CompletedTask;
-        if (_throneRefreshTask is { IsCompleted: false }) return _throneRefreshTask;
-        return _throneRefreshTask = RefreshThroneCoreAsync(discover);
+        if (_throneClosed || _throneBusy || (_throneTesting && discover)) return Task.CompletedTask;
+        if (_throneRefreshTask is { IsCompleted: false })
+        {
+            if (discover && !_discovering) _discoverQueued = true;
+            return _throneRefreshTask;
+        }
+        return _throneRefreshTask = RefreshLoopAsync(discover);
     }
+
+    async Task RefreshLoopAsync(bool discover)
+    {
+        do
+        {
+            _discovering = discover;
+            _discoverQueued = false;
+            await RefreshThroneCoreAsync(discover);
+            discover = _discoverQueued;
+        } while (discover && !_throneClosed && !_throneTesting && !_throneBusy);
+        _discovering = false;
+    }
+
+    async Task LoadThroneCatalogAsync(IThroneApi api, CancellationToken token)
+    {
+        var groups = ThroneData.Groups(await api.CallAsync("GET", "/v1/groups", cancel: token));
+        var profiles = await ThroneData.ReadProfiles(api, token, brief: true);
+        bool fullCatalog = false;
+        if (FallbackSourceMatches && _fallbackOptions.ProfileIds.Length > 0)
+        {
+            // On 1.5 request just the selected rows with their endpoint identities.
+            // Older clients ignore fields and already supply full rows.
+            var wanted = _fallbackOptions.ProfileIds.ToHashSet();
+            int[] ids = profiles.Where(p => wanted.Contains(p.Id) && p.Identity == null).Select(p => p.Id).ToArray();
+            if (ids.Length > 0)
+                profiles = MergeDetails(profiles, await ThroneData.ReadProfiles(api, token, ids: ids));
+            if (_fallbackOptions.Identities is { } keys)
+            {
+                var present = profiles.Select(p => p.Id).ToHashSet();
+                if (keys.Keys.Any(id => !present.Contains(id)) &&
+                    (!_catalogValid || _discovering || !groups.SequenceEqual(_throneGroups) ||
+                        !present.SetEquals(_throneProfiles.Select(p => p.Id))))
+                {
+                    profiles = await ThroneData.ReadProfiles(api, token);
+                    fullCatalog = true;
+                }
+            }
+        }
+        token.ThrowIfCancellationRequested();
+        _detailsAt.Clear();
+        _throneGroups = groups;
+        _throneProfiles = profiles;
+        _catalogValid = true; _catalogAt = Environment.TickCount64;
+        if (FallbackSourceMatches && _fallbackOptions.ProfileIds.Length > 0 && !App.SmokeTest)
+        {
+            var next = _fallbackOptions.Remember(profiles, allowRebind: fullCatalog);
+            if (next.Serialize() != _fallbackOptions.Serialize() && next.Serialize().Length <= 262_144 && _saveFallback(next))
+            {
+                CancelThroneFallback(); _fallbackOptions = next;
+            }
+        }
+    }
+
+    static ThroneProfile[] MergeDetails(ThroneProfile[] profiles, ThroneProfile[] details)
+    {
+        var byId = details.DistinctBy(p => p.Id).ToDictionary(p => p.Id);
+        return profiles.Select(p => byId.TryGetValue(p.Id, out var updated) && p.Group == updated.Group ? updated : p).ToArray();
+    }
+
+    async Task LoadThroneGroupAsync(int group, bool force = false)
+    {
+        if (group < 0 || _throneApi is not { } api || _throneTesting || _throneClosed || _throneLoading) return;
+        if (!force && _detailsAt.TryGetValue(group, out long stamp) && Environment.TickCount64 - stamp < 30_000) return;
+        await _throneGate.WaitAsync();
+        try
+        {
+            if (_throneClosed || !ReferenceEquals(api, _throneApi) || _throneTesting || _throneLoading) return;
+            var details = await ThroneData.ReadProfiles(api, _throneLifetime.Token, group: group);
+            if (_throneClosed || !ReferenceEquals(api, _throneApi)) return;
+            _throneProfiles = _throneProfiles.Where(p => p.Group != group).Concat(details.Where(p => p.Group == group)).ToArray();
+            _detailsAt[group] = Environment.TickCount64;
+            if (_view == View.ThroneServers && _thronePreferences.Group == group) FillThroneServers();
+            if (_view == View.ThroneFallbackChoices) FillFallbackChoices();
+        }
+        catch (Exception ex) { if (!_throneClosed) _throneMessage = ThroneError(ex); }
+        finally { _throneGate.Release(); if (!_throneClosed) SyncThrone(); }
+    }
+
     async Task RefreshThroneCoreAsync(bool discover)
     {
-        _throneLoading = discover; if (discover) SyncThrone();
+        // The worker may itself be waiting for the gate. Finish its cancellation
+        // first, while cleanup can still use the old endpoint's key.
+        _throneLoading = discover;
+        if (discover) { SyncThrone(); await PauseThroneFallbackAsync(); }
         _throneConnectionRefused = false;
         await _throneGate.WaitAsync();
         try
@@ -77,6 +201,15 @@ public partial class MainWindow
             {
                 var found = await Task.Run(() => _findThrone(_thronePreferences), _throneLifetime.Token);
                 if (_throneClosed) { found.Endpoint?.Dispose(); return; }
+                bool changed = !string.Equals(found.DataDirectory, _throneInstallation?.DataDirectory, StringComparison.OrdinalIgnoreCase);
+                if (changed || found.Endpoint == null)
+                {
+                    _catalogValid = false;
+                    _throneGroups = []; _throneProfiles = []; _detailsAt.Clear();
+                    _fallbackLastSwitch = ""; _throneObservedRunning = false; _pendingThroneProfile = null;
+                    _fallbackService.Reset();
+                    if (changed && _throneInstallation != null) _thronePreferences = _thronePreferences with { Profile = -1, Group = -1 };
+                }
                 _throneInstallation?.Endpoint?.Dispose();
                 _throneInstallation = found;
                 _throneApi = found.Endpoint == null ? null : new ThroneApi(found.Endpoint);
@@ -91,14 +224,35 @@ public partial class MainWindow
             if (_throneApi != null)
             {
                 _throneStatus = ThroneStatus.Parse(await _throneApi.CallAsync("GET", "/v1/status", cancel: _throneLifetime.Token));
-                if (_throneReadError) { _throneMessage = ""; _throneReadError = false; }
+                if (_throneReadError || !_throneStatus.Transitioning && _throneMessage == "Throne ещё переключается")
+                { _throneMessage = ""; _throneReadError = false; }
                 bool followActive = ShouldFollowThroneActive;
-                if (discover || followActive && !_throneProfiles.Any(p => p.Id == _throneStatus.ProfileId))
+                bool due = _catalogValid && Environment.TickCount64 - _catalogAt >= 60_000
+                    && (_fallbackOptions.Enabled || _view is View.Throne or View.ThroneGroups or View.ThroneServers or View.ThroneFallback or View.ThroneFallbackChoices);
+                bool reload = !_throneTesting && (discover || due || followActive && !_throneProfiles.Any(p => p.Id == _throneStatus.ProfileId));
+                if (reload)
                 {
-                    _throneGroups = ThroneData.Groups(await _throneApi.CallAsync("GET", "/v1/groups", cancel: _throneLifetime.Token));
-                    _throneProfiles = ThroneData.Profiles(await _throneApi.CallAsync("GET", "/v1/profiles", cancel: _throneLifetime.Token));
+                    try { await LoadThroneCatalogAsync(_throneApi, _throneLifetime.Token); }
+                    catch (Exception ex) when (!_throneClosed)
+                    {
+                        _catalogValid = false; _catalogAt = 0;
+                        _throneMessage = ThroneError(ex); _throneReadError = true;
+                        return;
+                    }
                 }
-                ReconcileThroneSelection(followActive, discover);
+                if (_pendingThroneProfile is { } expected && !_throneStatus.Transitioning)
+                {
+                    _pendingThroneProfile = null;
+                    if (_throneStatus.Running && _throneStatus.ProfileId == expected)
+                    {
+                        followActive = true;
+                        var chosen = _throneProfiles.FirstOrDefault(p => p.Id == expected);
+                        if (chosen != null) SaveThrone(_thronePreferences with { Profile = expected, Group = chosen.Group });
+                    }
+                    else { followActive = _throneStatus.Running; _throneMessage = "Сервер не переключился"; }
+                }
+                ReconcileThroneSelection(followActive, reload);
+                if (reload && !followActive) RefreshVisibleThroneRows();
             }
         }
         catch (OperationCanceledException) when (_throneClosed) { }
@@ -114,7 +268,9 @@ public partial class MainWindow
             if (!_throneClosed)
             {
                 SyncThrone();
-                if (discover) { FillThroneGroups(); FillThroneServers(); }
+                if (discover && _view == View.ThroneFallbackChoices) FillFallbackChoices();
+                if (discover && _view == View.ThroneServers && _catalogValid && !_throneReadError)
+                    _ = LoadThroneGroupAsync(_thronePreferences.Group);
             }
         }
     }
@@ -133,7 +289,18 @@ public partial class MainWindow
         else if (normalize) NormalizeThroneSelection();
         _throneObservedRunning = _throneStatus.Running;
         if (_throneStatus.Running) _throneObservedProfile = _throneStatus.ProfileId;
-        if (followActive) { FillThroneGroups(); FillThroneServers(); }
+        if (followActive) RefreshVisibleThroneRows();
+    }
+
+    void RefreshVisibleThroneRows()
+    {
+        if (_view == View.ThroneGroups) FillThroneGroups();
+        if (_view == View.ThroneServers)
+        {
+            FillThroneServers();
+            if (!_throneLoading) _ = LoadThroneGroupAsync(_thronePreferences.Group);
+        }
+        if (_view == View.ThroneFallbackChoices) FillFallbackChoices();
     }
 
     void NormalizeThroneSelection()
@@ -196,25 +363,27 @@ public partial class MainWindow
         ThroneActiveFlag.Code = activeLabel.Code;
         ThroneActiveRow.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
         ThroneActive.Visibility = running ? Visibility.Visible : Visibility.Collapsed;
-        ThroneAction.IsEnabled = connected && !changing && !_throneLoading && !_throneTesting && (running || _thronePreferences.Profile >= 0 || _throneStatus?.LastProfileId >= 0);
+        ThroneAction.IsEnabled = connected && !changing && !_throneLoading && (!_throneTesting || running) && (running || _thronePreferences.Profile >= 0 || _throneStatus?.LastProfileId >= 0);
         ThronePlay.Visibility = !running && !changing ? Visibility.Visible : Visibility.Collapsed;
         ThronePause.Visibility = running && !changing ? Visibility.Visible : Visibility.Collapsed;
         ThroneBusyIcon.Visibility = changing ? Visibility.Visible : Visibility.Collapsed;
         string action = running ? "Выключить Throne" : "Включить Throne";
         ThroneAction.ToolTip = action; AutomationProperties.SetName(ThroneAction, action);
-        MenuThrone.Text = connected ? running ? "Вкл." : _throneStatus?.Transitioning == true ? "…" : "Выкл." : "";
         ThroneGroupText.Text = _throneGroups.FirstOrDefault(g => g.Id == _thronePreferences.Group)?.Name ?? "Нет групп";
         string? selectedName = running && _thronePreferences.Profile == _throneStatus!.ProfileId && _throneStatus.ProfileName.Length > 0
             ? _throneStatus.ProfileName : _throneProfiles.FirstOrDefault(p => p.Id == _thronePreferences.Profile)?.Name;
         var serverLabel = CountryFlags.Parse(selectedName ?? "Нет серверов");
         ThroneServerText.Text = serverLabel.Label;
         ThroneServerFlag.Code = serverLabel.Code;
-        ThroneGroupButton.IsEnabled = ThroneServerButton.IsEnabled = connected && !changing && !_throneLoading && !_throneTesting;
+        ThroneServerButton.IsEnabled = connected && !changing && !_throneLoading && !_throneReadError;
+        ThroneGroupButton.IsEnabled = ThroneServerButton.IsEnabled && !_throneTesting;
+        ThroneCancelPing.Visibility = _throneTesting ? Visibility.Visible : Visibility.Collapsed;
         ThronePing.Content = _throneTesting ? "Остановить тест" : "Проверить пинг";
-        ThronePing.IsEnabled = connected && !_throneBusy && (_throneTesting ? _throneJob != null : _throneProfiles.Any(p => p.Group == _thronePreferences.Group && p.Type != "autoselector"));
+        ThronePing.IsEnabled = _throneTesting || ThroneServerButton.IsEnabled && _throneProfiles.Any(p => p.Group == _thronePreferences.Group && p.Type != "autoselector");
         ThroneSort.Content = _thronePreferences.SortByLatency ? "По пингу ↑" : "По порядку";
-        foreach (var rows in new[] { ThroneGroupRows, ThroneServerRows })
-            foreach (Button row in rows.Children.OfType<Button>()) row.IsEnabled = connected && !changing && !_throneLoading && !_throneTesting;
+        ThroneServerRows.IsEnabled = ThroneGroupRows.IsEnabled = ThroneGroupButton.IsEnabled;
+        if (_view == View.ThroneServers) SyncServerNote();
+        if (_view == View.ThroneGroups) SyncGroupNote();
         ThroneNote.Text = _throneMessage;
         ThroneNote.Visibility = _throneMessage.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         // Keep the downloaded file, not its obsolete call to action. API may be
@@ -222,6 +391,8 @@ public partial class MainWindow
         ThroneInstallOffer.Visibility = _throneInstallerFile != null && !capable && !connected ? Visibility.Visible : Visibility.Collapsed;
         ThroneRunInstaller.IsEnabled = !_throneInstalling;
         ThroneHomeRow.Visibility = capable || connected ? Visibility.Visible : Visibility.Collapsed;
+        ThroneFallbackRow.Visibility = capable || connected ? Visibility.Visible : Visibility.Collapsed;
+        SyncThroneFallback();
         ThroneHomeSwitch.Set(_thronePreferences.ShowOnHome, false);
         SyncHomeThrone();
         ThroneContent.Measure(new Size(340, double.PositiveInfinity));
@@ -234,11 +405,15 @@ public partial class MainWindow
     {
         if (!ThroneAction.IsEnabled || _throneBusy || _throneApi == null) return;
         bool start = _throneStatus?.Running != true;
+        await StopThronePingAsync();
+        await PauseThroneFallbackAsync();
+        if (_throneClosed || _throneStatus == null || _throneStatus.Running == start) return;
         if (start) await StartNetworkAsync(NetworkApp.Throne);
         else if (_networkStart == null) await ChangeThroneAsync(false, _thronePreferences.Profile);
     }
     async Task<bool> ChangeThroneAsync(bool start, int profile)
     {
+        CancelThroneFallback();
         if (_throneBusy || _throneTesting || _throneApi == null) return false;
         _throneBusy = true; _throneMessage = ""; SyncThrone();
         await _throneGate.WaitAsync();
@@ -248,20 +423,29 @@ public partial class MainWindow
             var result = await _throneApi.CallAsync(start ? "PUT" : "DELETE", "/v1/connection", body, cancel: _throneLifetime.Token);
             _throneStatus = ThroneStatus.Parse(result); // 202 is a transition, never fabricated success
             _thronePolledAt = Environment.TickCount64;
+            if (_throneStatus.Transitioning && _networkStart != NetworkApp.Zapret)
+            {
+                _transitionDeadline = Environment.TickCount64 + 12_000;
+                _quickStatus.Start(TimeSpan.FromMilliseconds(200));
+            }
+            if (!start) _pendingThroneProfile = null;
             return true;
         }
         catch (OperationCanceledException) when (_throneClosed) { return false; }
         catch (Exception ex) { _throneMessage = ThroneError(ex); return false; }
-        finally { _throneBusy = false; _throneGate.Release(); if (!_throneClosed) SyncThrone(); }
+        finally { _throneBusy = false; _throneGate.Release(); if (!_throneClosed) { SyncThrone(); RearmThroneCollapse(); } }
     }
 
     async void ThroneGroups_Click(object sender, RoutedEventArgs e)
     {
-        ShowPanel(Panel.ThroneGroups); FillThroneGroups(); await RefreshThroneAsync(true);
+        ShowPanel(Panel.ThroneGroups); FillThroneGroups(); await OpenThroneAsync();
     }
     async void ThroneServers_Click(object sender, RoutedEventArgs e)
     {
-        ShowPanel(Panel.ThroneServers); ThroneServerFilter.Text = ""; FillThroneServers(); await RefreshThroneAsync(true);
+        ShowPanel(Panel.ThroneServers);
+        if (ThroneServerFilter.Text.Length != 0) ThroneServerFilter.Clear(); else FillThroneServers();
+        await OpenThroneAsync();
+        if (_view == View.ThroneServers) await LoadThroneGroupAsync(_thronePreferences.Group);
     }
     Button ThroneChoice(string title, string detail, bool selected, int id, Action choose, bool server = false)
     {
@@ -275,47 +459,83 @@ public partial class MainWindow
         tail.Children.Add(new TextBlock { Text = detail, Foreground = _dim, FontSize = 11, VerticalAlignment = VerticalAlignment.Center });
         if (selected) tail.Children.Add(new Icon { Kind = Glyph.Check, Width = 12, Height = 12, Fill = Brushes.White, Margin = new(8, 0, 0, 0) });
         Grid.SetColumn(tail, 1); grid.Children.Add(tail);
-        var button = new Button { Style = (Style)FindResource("MenuEditButton"), Height = 46, Content = grid, Tag = id, IsEnabled = _throneStatus != null && !_throneStatus.Transitioning && !_throneBusy && !_throneLoading && !_throneTesting };
+        var button = new Button { Style = (Style)FindResource("MenuEditButton"), Height = 46, Content = grid, Tag = id };
         AutomationProperties.SetName(button, title + (selected ? ", выбран" : "")); button.Click += (_, _) => choose(); return button;
     }
     void FillThroneGroups()
     {
         if (_throneClosed) return;
-        ThroneGroupRows.Children.Clear();
-        foreach (var group in _throneGroups)
-            ThroneGroupRows.Children.Add(ThroneChoice(group.Name, group.Count.ToString(), group.Id == _thronePreferences.Group, group.Id, () =>
+        var groups = _throneGroups;
+        ThroneGroupRows.Bind(ThroneGroupsScroll, groups.Length, i =>
+        {
+            var group = groups[i];
+            return ThroneChoice(group.Name, group.Count.ToString(), group.Id == _thronePreferences.Group, group.Id, () =>
             {
+                if (!ReferenceEquals(groups, _throneGroups) || !ThroneGroupButton.IsEnabled) return;
                 int profile = _throneProfiles.FirstOrDefault(p => p.Group == group.Id && p.Id == _throneStatus?.ProfileId)?.Id
                     ?? _throneProfiles.FirstOrDefault(p => p.Group == group.Id)?.Id ?? -1;
                 if (SaveThrone(_thronePreferences with { Group = group.Id, Profile = profile })) ShowPanel(Panel.Throne);
                 SyncThrone();
-            }));
-        ThroneGroupsEmpty.Visibility = _throneGroups.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        ThroneGroupsView.Height = Math.Clamp(68 + _throneGroups.Length * 46, 164, 430);
+            });
+        });
+        SyncGroupNote();
+    }
+
+    void SyncGroupNote()
+    {
+        ThroneGroupsEmpty.Text = _throneReadError ? _throneMessage : "Добавь подписку или серверы в Throne";
+        ThroneGroupsEmpty.Visibility = _throneReadError || _throneGroups.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        ThroneGroupsView.Height = Math.Clamp(68 + _throneGroups.Length * 46 + (_throneReadError ? 36 : 0), 164, 430);
         if (_view == View.ThroneGroups) UpdateTargets();
     }
+
     void FillThroneServers()
     {
         if (_throneClosed || ThroneServerRows == null) return;
-        double offset = ThroneServersScroll.VerticalOffset;
-        ThroneServerRows.Children.Clear();
         string filter = ThroneServerFilter.Text.Trim();
-        var profiles = ThroneData.Sorted(_throneProfiles.Where(p => p.Group == _thronePreferences.Group && p.Name.Contains(filter, StringComparison.CurrentCultureIgnoreCase)), _thronePreferences.SortByLatency);
-        foreach (var profile in profiles)
-            ThroneServerRows.Children.Add(ThroneChoice(profile.Name, ThroneData.LatencyText(profile.Latency), profile.Id == (_throneStatus?.Running == true ? _throneStatus.ProfileId : _thronePreferences.Profile), profile.Id, async () =>
-            {
-                if (_networkStart != null || _throneBusy || _throneTesting) return;
-                // Choosing a server switches an existing connection; offline it
-                // only chooses the next start, without silently enabling a VPN.
-                if (_throneStatus?.Running == true && !await StartNetworkAsync(NetworkApp.Throne, profile.Id, replaceRunning: true)) { FillThroneServers(); return; }
-                if (SaveThrone(_thronePreferences with { Profile = profile.Id })) ShowPanel(Panel.Throne);
-                SyncThrone();
-            }, server: true));
-        ThroneServerNote.Text = _throneTesting ? "Проверяю задержку через серверы…" : profiles.Length == 0 ? "Серверы не найдены" : _throneMessage;
-        ThroneServersView.Height = Math.Clamp(146 + profiles.Length * 46 + (ThroneServerNote.Text.Length > 0 ? 28 : 0), 238, 466);
-        if (_view == View.ThroneServers) UpdateTargets();
-        ThroneServersScroll.ScrollToVerticalOffset(offset);
+        int group = _thronePreferences.Group;
+        bool reset = group != _serverGroup || filter != _lastFilter;
+        _serverGroup = group; _lastFilter = filter;
+        var profiles = ThroneData.Sorted(_throneProfiles.Where(p => p.Group == group && (filter.Length == 0 ||
+            p.Name.Contains(filter, StringComparison.CurrentCultureIgnoreCase))), _thronePreferences.SortByLatency);
+        _serverCount = profiles.Length;
+        int selected = _throneStatus?.Running == true ? _throneStatus.ProfileId : _thronePreferences.Profile;
+        ThroneServerRows.Bind(ThroneServersScroll, profiles.Length, i =>
+        {
+            var profile = profiles[i];
+            return ThroneChoice(profile.Name, ThroneData.LatencyText(profile.Latency), profile.Id == selected,
+                profile.Id, () => ChooseThroneServer(profile), server: true);
+        }, reset);
+        SyncServerNote();
     }
+
+    async void ChooseThroneServer(ThroneProfile profile)
+    {
+        if (_networkStart != null || _throneBusy || _throneLoading || _throneTesting || _throneReadError ||
+            _throneStatus == null || _throneStatus.Transitioning || !_throneProfiles.Contains(profile)) return;
+        if (_throneStatus.Running && _throneStatus.ProfileId != profile.Id)
+        {
+            if (!await StartNetworkAsync(NetworkApp.Throne, profile.Id, replaceRunning: true))
+            { FillThroneServers(); return; }
+            if (_throneStatus?.Transitioning == true) _pendingThroneProfile = profile.Id;
+            else if (_throneStatus?.Running != true || _throneStatus.ProfileId != profile.Id)
+            { _throneMessage = "Сервер не переключился"; SyncThrone(); return; }
+        }
+        if (_pendingThroneProfile != null || SaveThrone(_thronePreferences with { Profile = profile.Id, Group = profile.Group }))
+        {
+            if (_panel == Panel.ThroneServers) ShowPanel(Panel.Throne);
+        }
+        SyncThrone();
+    }
+
+    void SyncServerNote()
+    {
+        ThroneServerNote.Text = _throneTesting ? "Проверяю задержку через серверы…" :
+            _throneMessage.Length != 0 ? _throneMessage : _serverCount == 0 ? "Серверы не найдены" : "";
+        ThroneServersView.Height = Math.Clamp(146 + _serverCount * 46 + (ThroneServerNote.Text.Length > 0 ? 32 : 0), 238, 466);
+        if (_view == View.ThroneServers) UpdateTargets();
+    }
+
     void ThroneServerFilter_TextChanged(object sender, TextChangedEventArgs e) => FillThroneServers();
     void ThroneSearch_MouseDown(object sender, MouseButtonEventArgs e)
     {
@@ -339,36 +559,75 @@ public partial class MainWindow
         SaveThrone(_thronePreferences with { SortByLatency = !_thronePreferences.SortByLatency }); SyncThrone(); FillThroneServers();
     }
 
+    async Task StopThronePingAsync()
+    {
+        _pingCancel?.Cancel();
+        if (_pingTask != null) await _pingTask;
+    }
+
     async void ThronePing_Click(object sender, RoutedEventArgs e)
     {
-        if (_throneApi == null || _throneBusy) return;
-        if (_throneTesting)
-        {
-            if (_throneJob is not { } id) return;
-            _throneBusy = true; SyncThrone();
-            try { await _throneApi.CallAsync("DELETE", $"/v1/tests/{id}", cancel: _throneLifetime.Token); }
-            catch (Exception ex) { if (!_throneClosed) _throneMessage = ThroneError(ex); }
-            finally { _throneBusy = false; if (!_throneClosed) { SyncThrone(); FillThroneServers(); } }
-            return;
-        }
-        if (!ThronePing.IsEnabled) return;
-        _throneTesting = true; _throneMessage = ""; int group = _thronePreferences.Group;
-        var api = _throneApi; SyncThrone(); FillThroneServers();
+        if (_throneTesting) { await StopThronePingAsync(); return; }
+        if (_throneApi == null || _throneBusy || _throneLoading || _throneClosed || !ThronePing.IsEnabled || _networkStart != null) return;
+        _throneTesting = true;
+        await (_pingTask = PingGroupAsync(_throneApi, _thronePreferences.Group));
+    }
+
+    async Task PingGroupAsync(IThroneApi api, int group)
+    {
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(_throneLifetime.Token);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token);
+        deadline.CancelAfter(_pingLimit);
+        _pingCancel = cancel;
+        _throneMessage = "";
+        SyncThrone();
+        int? owned = null;
+        bool done = false;
         try
         {
+            await PauseThroneFallbackAsync();
+            deadline.Token.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(api, _throneApi) || _throneLoading || _throneBusy) return;
+            // Keep the accepted job id even when the user cancels during POST.
             var job = await api.CallAsync("POST", "/v1/tests", new { kind = "latency", group, wait = false }, cancel: _throneLifetime.Token);
-            _throneJob = job.GetProperty("id").GetInt32(); SyncThrone();
+            int id = job.GetProperty("id").GetInt32();
+            if (id < 0) throw new InvalidDataException("Проверка не запущена");
+            owned = id;
             while (job.GetProperty("state").GetString() == "running")
             {
-                await Task.Delay(1000, _throneLifetime.Token);
-                job = await api.CallAsync("GET", $"/v1/tests/{_throneJob}", cancel: _throneLifetime.Token);
+                await Task.Delay(500, deadline.Token);
+                job = await api.CallAsync("GET", $"/v1/tests/{id}", cancel: deadline.Token);
+                if (job.GetProperty("id").GetInt32() != id) { owned = null; throw new InvalidDataException("Проверка изменилась"); }
             }
-            _throneProfiles = ThroneData.Profiles(await api.CallAsync("GET", "/v1/profiles", cancel: _throneLifetime.Token));
-            if (job.GetProperty("state").GetString() == "done") SaveThrone(_thronePreferences with { SortByLatency = true });
+            owned = null;
+            done = job.GetProperty("state").GetString() == "done";
+            if (done && ReferenceEquals(api, _throneApi))
+            {
+                var details = await ThroneData.ReadProfiles(api, deadline.Token, group: group);
+                deadline.Token.ThrowIfCancellationRequested();
+                _throneProfiles = MergeDetails(_throneProfiles, details.Where(p => p.Group == group).ToArray());
+                _detailsAt[group] = Environment.TickCount64;
+                SaveThrone(_thronePreferences with { SortByLatency = true });
+            }
         }
-        catch (OperationCanceledException) when (_throneClosed) { }
+        catch (OperationCanceledException) { if (!cancel.IsCancellationRequested) _throneMessage = "Время проверки истекло"; }
         catch (Exception ex) { _throneMessage = ThroneError(ex); }
-        finally { _throneTesting = false; _throneJob = null; if (!_throneClosed) { SyncThrone(); FillThroneGroups(); FillThroneServers(); } }
+        finally
+        {
+            if (owned != null)
+            {
+                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                try { await api.CallAsync("DELETE", $"/v1/tests/{owned}", cancel: cleanup.Token); } catch { }
+            }
+            _pingCancel = null;
+            _throneTesting = false;
+            if (!_throneClosed)
+            {
+                SyncThrone();
+                if (done) RefreshVisibleThroneRows();
+                RearmThroneCollapse();
+            }
+        }
     }
 
     async void ThroneBrowse_Click(object sender, RoutedEventArgs e)
@@ -420,9 +679,9 @@ public partial class MainWindow
             _throneMessage = "";
         }
         catch (OperationCanceledException) when (_throneClosed) { }
-        catch (OperationCanceledException) { _throneMessage = "Загрузка отменена"; }
+        catch (OperationCanceledException) { _throneMessage = cancellation.IsCancellationRequested ? "Загрузка отменена" : "Throne: время загрузки истекло"; }
         catch (Exception ex) { _throneMessage = ex is InvalidDataException ? ex.Message : "Не удалось скачать Throne. Попробуй ещё раз"; }
-        finally { _throneDownloading = false; _throneDownloadCancel = null; if (!_throneClosed) SyncThrone(); }
+        finally { _throneDownloading = false; _throneDownloadCancel = null; if (!_throneClosed) { SyncThrone(); RearmThroneCollapse(); } }
     }
     async void ThroneRunInstaller_Click(object sender, RoutedEventArgs e) => await RunThroneInstallerAsync();
 

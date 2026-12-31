@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Input;
@@ -13,9 +13,9 @@ namespace DynamicIsland;
 
 public partial class MainWindow : Window
 {
-    enum View { Idle, Media, CinemaMedia, Timer, Record, Volume, Charge, Headset, Focus, Toast, Notice, MediaBig, IdleBig, TimerBig, TimerSet, RecordBig, RecordSet, Menu, Settings, Look, Shelf, Weather, Place, Qr, Update, Lyrics, Loading, Codex, MenuLayout, Zapret, ZapretFolders, ZapretStrategies, Throne, ThroneGroups, ThroneServers, Mixer, ShelfNote, ReleaseNotes, ImageTranslation, Bindings }
+    enum View { Idle, Media, CinemaMedia, Timer, Record, Volume, Charge, Headset, Focus, Toast, Notice, MediaBig, IdleBig, TimerBig, TimerSet, RecordBig, RecordSet, Menu, Settings, Look, Shelf, Weather, Place, Qr, Update, Lyrics, Loading, Codex, MenuLayout, Zapret, ZapretFolders, ZapretStrategies, Throne, ThroneGroups, ThroneServers, Mixer, ShelfNote, ReleaseNotes, ImageTranslation, Bindings, ThroneFallback, ThroneFallbackChoices }
 
-    enum Panel { None, Player, Timer, TimerSet, Record, Menu, Settings, Look, Shelf, Weather, Place, Qr, Update, Lyrics, Codex, MenuLayout, Zapret, ZapretFolders, ZapretStrategies, Throne, ThroneGroups, ThroneServers, Mixer, ShelfNote, ReleaseNotes, ImageTranslation, Bindings }
+    enum Panel { None, Player, Timer, TimerSet, Record, Menu, Settings, Look, Shelf, Weather, Place, Qr, Update, Lyrics, Codex, MenuLayout, Zapret, ZapretFolders, ZapretStrategies, Throne, ThroneGroups, ThroneServers, Mixer, ShelfNote, ReleaseNotes, ImageTranslation, Bindings, ThroneFallback, ThroneFallbackChoices }
 
     readonly record struct PillShape(double Width, double Height, double Radius);
 
@@ -45,6 +45,8 @@ public partial class MainWindow : Window
         [View.Look] = new(352, LookHeight, 34),
         [View.MenuLayout] = new(380, 408, 34),
         [View.Throne] = new(360, 326, 34),
+        [View.ThroneFallback] = new(400, 372, 34),
+        [View.ThroneFallbackChoices] = new(420, 466, 34),
         [View.ThroneGroups] = new(380, 430, 34),
         [View.ThroneServers] = new(400, 466, 34),
         [View.Zapret] = new(360, 284, 34),
@@ -156,6 +158,8 @@ public partial class MainWindow : Window
             [View.Look] = LookView,
             [View.MenuLayout] = MenuLayoutView,
             [View.Throne] = ThroneView,
+            [View.ThroneFallback] = ThroneFallbackView,
+            [View.ThroneFallbackChoices] = ThroneFallbackChoicesView,
             [View.ThroneGroups] = ThroneGroupsView,
             [View.ThroneServers] = ThroneServersView,
             [View.Zapret] = ZapretView,
@@ -188,7 +192,8 @@ public partial class MainWindow : Window
         _forcedTimerSeconds = double.TryParse(Argument("--timer"), NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds) ? seconds : 0;
         _forcedHeadsetCharge = int.TryParse(Argument("--headset"), out int charge) ? Math.Clamp(charge, 0, 100) : Headset.Unknown;
 
-        _shapeLoop = new FrameLoop(AdvanceShape);
+        _shapeLoop = new FrameLoop(AdvanceShape, usePresentationTime: true);
+        Closed += (_, _) => _shapeLoop.Stop();
         _glass = new Glass(this);
         _eqLoop = new FrameLoop(AdvanceEq, EqFrameSeconds);
         _seekLoop = new FrameLoop(AdvanceSeek);
@@ -232,7 +237,10 @@ public partial class MainWindow : Window
         PrepareMenuRetention();
         PrepareImageTranslation();
         PrepareZapret();
+        _quickStatus = new(QuickThroneStatus);
         PrepareThrone();
+        PrepareThroneFallback();
+        PrepareMixerInput();
         PrepareWeatherHours();
         ApplyTimerTint();
         ApplyRecordTint();
@@ -259,6 +267,8 @@ public partial class MainWindow : Window
         IdleView.Visibility = Visibility.Visible;
         IdleView.Opacity = 1;
 
+        PagePrevious.RenderTransform = _previousMove;
+        PageNext.RenderTransform = _nextMove;
         Shared.RenderTransform = CreateViewTransforms();
         ArtSpot.Clip = Squircle.Of(new Rect(0, 0, FullCoverSize, FullCoverSize), CoverRadius);
         LyricBox.CacheMode = _lyricCache;
@@ -429,6 +439,7 @@ public partial class MainWindow : Window
         {
             Safely(UpdateClock);
             if (_view == View.Codex) Safely(SyncCodex);
+            if (_view == View.Settings) SyncAutostart(false);
             if (_view == View.Mixer) Safely(RefreshMixer);
             if (ShouldPollThrone) PollThrone();
             if ((_view is View.Zapret or View.ZapretFolders or View.ZapretStrategies || _view == View.Menu && _menuButtons["zapret"].Visibility == Visibility.Visible)
@@ -452,6 +463,8 @@ public partial class MainWindow : Window
             Panel.Look => View.Look,
             Panel.MenuLayout => View.MenuLayout,
             Panel.Throne => View.Throne,
+            Panel.ThroneFallback => View.ThroneFallback,
+            Panel.ThroneFallbackChoices => View.ThroneFallbackChoices,
             Panel.ThroneGroups => View.ThroneGroups,
             Panel.ThroneServers => View.ThroneServers,
             Panel.Zapret => View.Zapret,
@@ -501,6 +514,7 @@ public partial class MainWindow : Window
         View previous = _view;
         PillShape from = ShapeOf(previous);
         _view = target;
+        if (target == View.Settings) SyncAutostart(false);
         if (target == View.IdleBig)
         {
             SyncHomeThrone();
@@ -518,7 +532,7 @@ public partial class MainWindow : Window
         SwitchView(_views[target], _pageDirection != 0 ? _pageDirection : MenuDirection(previous, target));
         if (target == View.Place) BeginTyping();
         else if (previous == View.Place) EndTyping();
-        if (previous == View.ThroneServers) EndThroneTyping();
+        if (previous is View.ThroneServers or View.ThroneFallbackChoices) EndThroneTyping();
         if (target is View.Shelf or View.ShelfNote) BeginShelfTyping(target == View.ShelfNote);
         else if (previous is View.Shelf or View.ShelfNote) EndShelfTyping();
         MoveMediaSpot(previous, target, to);
@@ -558,7 +572,8 @@ public partial class MainWindow : Window
         || parent == View.Look && page == View.MenuLayout
         || parent == View.Shelf && page == View.ShelfNote
         || parent == View.Zapret && page is View.ZapretFolders or View.ZapretStrategies
-        || parent == View.Throne && page is View.ThroneGroups or View.ThroneServers;
+        || parent == View.ThroneFallback && page == View.ThroneFallbackChoices
+        || parent == View.Throne && page is View.ThroneGroups or View.ThroneServers or View.ThroneFallback;
 
     PillShape ShapeOf(View view) => view switch
     {
@@ -577,6 +592,8 @@ public partial class MainWindow : Window
         View.MenuLayout => PillShapes[view] with { Height = MenuLayoutView.Height },
         View.Shelf => PillShapes[view] with { Height = ShelfView.Height },
         View.Mixer => PillShapes[view] with { Height = MixerView.Height },
+        View.ThroneFallback => PillShapes[view] with { Height = ThroneFallbackView.Height },
+        View.ThroneFallbackChoices => PillShapes[view] with { Height = ThroneFallbackChoicesView.Height },
         View.Zapret => PillShapes[view] with { Height = ZapretView.Height },
         View.Throne => PillShapes[view] with { Height = ThroneView.Height },
         View.ThroneGroups => PillShapes[view] with { Height = ThroneGroupsView.Height },
@@ -642,6 +659,11 @@ public partial class MainWindow : Window
     void Collapse()
     {
         if (RetainMenuForPointer()) return;
+        if (MixerInputActive)
+        {
+            if (!MixerView.IsMouseCaptureWithin) _collapseTimeout.Start(TimeSpan.FromMilliseconds(1300));
+            return;
+        }
         if (_ringing || _hovered || _pickingFiles || IsTyping || _recordingBinding != null || _menuDragId != null || _zapretBusy || _throneBusy || _throneDownloading || _imageTranslationBusy
             || _view == View.MenuLayout && IsActive && MenuLayoutView.IsKeyboardFocusWithin) return;
         ShowPanel(Panel.None);
